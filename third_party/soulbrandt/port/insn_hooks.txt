@@ -1,0 +1,462 @@
+# Instruction hooks for the PPU lift: ppu_lifter.py --insn-hooks @port/insn_hooks.txt
+# Each line: guest address = host function. The lifted code calls the function
+# with (ctx, address) right after that instruction. See docs/28, "Camera
+# catch-up at any frame rate".
+#
+# des_motion_blur (port/des_options.cpp): DES_MOTION_BLUR=0 inverts the blur
+# stage's test of its enable byte, like RPCS3's "Disable Motion Blur" patch
+# (bne -> beq at 0x00217E7C).
+0x00217E70=des_motion_blur   # cmpwi cr7, r0 (= byte +0x1D4), 0
+
+# Dev hooks (docs/55). Every line calls des_dev_hook, which is empty in release builds.
+0x00280E64=des_dev_hook   # dev hook: hit HP damage (ApplyDamage 0x00280DC8)
+0x00280F88=des_dev_hook   # dev hook: hit stamina damage (ApplyDamage)
+0x0028B224=des_dev_hook   # dev hook: hit damage after the calculation (handler 0x0028B1D8)
+0x002818D0=des_dev_hook   # dev hook: fraction damage (0x002816D0)
+0x00280724=des_dev_hook   # dev hook: SpEffect HP change (0x002806D8)
+0x00280C78=des_dev_hook   # dev hook: SpEffect MP change (0x00280A08)
+0x0026FB20=des_dev_hook   # dev hook: AddHP
+0x0026FC48=des_dev_hook   # dev hook: SetMP
+0x0026FC98=des_dev_hook   # dev hook: SetStamina
+0x00286614=des_dev_hook   # dev hook: dash cost (0x00286020)
+0x002E09E4=des_coop_hook   # bl 0x0026F378 in a character's model update 0x002E0968 (the phantom draw path's check for type 4 for 0x000DB508; r31 the character): a friend's NPCs of type 4 drawn as the host draws them, not as phantoms
+0x002E0A2C=des_coop_hook   # bl 0x0026F378 in a character's model update 0x002E0968 (0x0025D418's type read; r29 the character): a friend's NPCs of type 4 drawn as the host draws them, not as phantoms
+0x002E0BDC=des_coop_hook   # bl 0x0026F378 where a character's main draw object (+0x6A4) is made, 0x002E0AE0 (the phantom draw path's check for type 4; r27 the character): a friend's NPCs of type 4 made as the host makes them, not as phantoms
+0x002E0C20=des_coop_hook   # bl 0x0026F378 where a character's main draw object (+0x6A4) is made, 0x002E0AE0 (0x0025D418's type read; r27 the character): a friend's NPCs of type 4 made as the host makes them, not as phantoms
+0x002EDEB0=des_dev_hook   # dev hook: root-motion factor (0x002EDDA0)
+0x0027882C=des_dev_hook   # dev hook: weapon action stamina cost (0x002784C0)
+
+# des_dbgmenu_hook (port/des_dbgmenu.cpp, docs/180 and 181): the game's own debug menus with DES_DBGMENU and
+# DES_DBGMENU_TITLE, and its debug camera with DES_FREECAM, which keep the session offline. Nothing happens at these
+# without them.
+0x00020F44=des_dbgmenu_hook   # bl create_debug_menu 0x00015A58 has returned the menu (r3); its root is still 0
+0x0016F42C=des_dbgmenu_hook   # cmpwi cr7, r3, 0 on the title step's 0x70 bytes, before the beq past its constructor 0x0018B7D0
+0x0001BB38=des_dbgmenu_hook   # bl 0x00015A50 in the frame function: the retail game's emptied debug menu call (a blr)
+0x0014422C=des_dbgmenu_hook   # DES_FREECAM: bl GetPadDeviceForIdx(0) 0x001C4AE0 in the frame step 0x00144160 (r31) has returned
+
+# des_cut_cam (port/des_options.cpp): the cutscene camera's keys (sibcam).
+# 0x005F71D0 loads the nearest of two keys 1/30 s apart (s < 0.5 ? earlier :
+# later); with DES_CUTFPS=1 the hooks blend the two by s. The first decides
+# once a call; the other three replace the loaded vector.
+0x005F7254=des_cut_cam   # lwz r9, -0x7F6C(r30): s (f10), the gap (f11) and the key indices are set; decides once a call
+0x005F72EC=des_cut_cam   # lvx v4: position (earlier r1+0xA0, later r1+0xB0)
+0x005F7394=des_cut_cam   # lvx v12: rotation in radians, before the wrap (earlier r1+0xD0, later r1+0xA0)
+0x005F743C=des_cut_cam   # lvx v2: scale (earlier r1+0x70, later r1+0xA0)
+
+# des_mouse_look (port/des_options.cpp): mouse look (docs/41) in the ChrExFollowCam
+# update. The update works yaw and pitch out again from the eye and the target
+# every frame, so the mouse's turn goes in where the stick's does, on a frame
+# that counts as one where the stick moved.
+0x00119670=des_mouse_look   # li r0, 4080: the entry (r3 = the camera); takes the counts once a game frame
+0x0011C910=des_mouse_look   # lfs f0, 0xF0(r1): the stick's pitch input, tested against 0 next; nonzero with a turn to make
+0x0011C758=des_mouse_look   # lwz r9, -0x7F84(r30): the angles rebuilt, the stick's turn next; adds the mouse's turn
+# The same update's camera options (issue #736) ride on it too: walls' turn off
+# (DES_CAM_WALL=0) zeroes the turn a wall gives the camera where it is read.
+0x0011C2FC=des_mouse_look   # lfs f12, 0x25C(r31): the turn a wall gives the camera, 0 for none (skips the turn)
+# The bow's aim view (ChrAimCam, the camera manager's modes 1 and 2) keeps its
+# angles from frame to frame, so the mouse's turn goes onto them at its entry.
+0x00110608=des_mouse_look   # li r0, 1776: the aim camera's entry (r3 = the camera, r5 = the character); takes the counts and turns its kept angles
+
+# des_cam_rate (port/des_options.cpp): loads of a per-frame ease factor k in the
+# camera code (cur += (target - cur) * k, tuned for 30 fps). Each is an lfs; the
+# hook rescales k to the frame time.
+
+# ChrExFollowCam update (0x00119670), the usual third-person camera.
+# All of these run every frame while walking.
+0x00119818=des_cam_rate   # k = +0x294 (0.1)
+0x001198D8=des_cam_rate   # k = 0.1 (constant), +0x174 towards +0x178
+0x00119FAC=des_cam_rate   # k = +0x144
+0x0011A018=des_cam_rate   # k = +0x144
+0x0011B830=des_cam_rate   # k = +0x1A8 (0.4)
+0x0011C0E8=des_cam_rate   # k = 1/30 (constant), +0x17C back towards +0x180
+0x0011C2BC=des_cam_rate   # k = +0x17C (0.1): the follow point's chase (vector lerp)
+0x0011D6E4=des_cam_rate   # k = +0x220 (0.06), +0x130
+0x0011D820=des_cam_rate   # k = +0x220 (0.06), +0x130
+
+# The same update's R3 reset (nothing in lock-on range) and lock-on look-at:
+# k = +0x224 (0.3) of the turn toward the target a frame. These run only while
+# a reset or a lock-on is active.
+0x0011A100=des_cam_rate   # R3 reset, pitch; the f10 copy at 0x0011A108 feeds yaw
+0x0011CF84=des_cam_rate   # lock-on look-at, pitch
+0x0011CF98=des_cam_rate   # lock-on look-at, yaw
+0x0011D2D4=des_cam_rate   # lock-on look-at, both axes from one length
+
+# des_cam_keep (port/des_options.cpp): a factor the camera keeps a frame,
+# pitch = base + (pitch - base) * r, tuned for 30 fps.
+0x0011C15C=des_cam_keep   # r = +0x18C (0.3): pitch return after a scripted angle
+
+# des_cam_step (port/des_options.cpp): a step a camera adds once a frame,
+# tuned for 30 fps. The hook scales it by the frame's 30 Hz steps.
+# The bow's aim view (ChrAimCam update 0x00110608): its zoom position +0x138
+# moves by the zoom input (-1, 0 or 1) times this step a frame, clamped to
+# [0, 1]. (Its field of view is lerp(+0x130, +0x134, +0x138), worked out
+# again each frame: no ease, so no des_cam_rate site.)
+0x001107C0=des_cam_step   # lfs f13, 0x13C(r31): the zoom step (0.1)
+
+# des_dof (port/des_options.cpp): DES_DOF=0 zeroes the two depth-of-field
+# strengths that the image-process update blends from the area's DOF_BANK rows.
+0x002184DC=des_dof   # lbz r0, 0x1C4(r31), the first instruction after the blend (bl 0x005EAF18)
+
+# DES_ASPECT wider than 16:9 (port/des_aspect.cpp): the HUD and menus kept 16:9
+# in the middle (unless DES_HUD=stretch). All are no-ops at 16:9.
+0x00606538=des_coop_hook   # bl 0x0026F378 in a cutscene's copy step 0x006060C0 (its +0x70 draw object's draw path, 0x000D9388: the check for type 4, the character in r29): a friend's copy of an NPC of type 4 drawn as the host does
+0x0060657C=des_coop_hook   # bl 0x0026F378 in a cutscene's copy step 0x006060C0 (its +0x70 draw object's draw path, 0x000D9388: 0x0025D418's type read, the character at the copy's +0xBC): a friend's copy of an NPC of type 4 drawn as the host does
+0x00609828=des_coop_hook   # bl 0x0026F378 in a cutscene's copy step 0x00609550 (its model, +0xD4, made by 0x000DB508: the check for type 4, the character in r29): a friend's copy of an NPC of type 4 drawn as the host does
+0x0060986C=des_coop_hook   # bl 0x0026F378 in a cutscene's copy step 0x00609550 (its model, +0xD4, made by 0x000DB508: 0x0025D418's type read, the character at the copy's +0xBC): a friend's copy of an NPC of type 4 drawn as the host does
+0x00718D84=des_hud_canvas     # stfs f13,0(r11): the menu canvas's right word (1280); widened to [-L, 1280+L]
+0x0079EF7C=des_hud_w2s        # stvx v31,0,r29: WorldToScreen's result; x spread onto the wider canvas
+0x007B5AE8=des_hud_onscreen   # lfs f13,0(r3): TargettingSite's on-screen test, x
+0x007B61D4=des_hud_onscreen   # lfs f13,0(r3): TargettingSite's update, the same test
+0x008AEB68=des_hud_onscreen   # lfs f13,0(r31): FloatingPCGauge's on-screen test, x
+0x007A6264=des_hud_onscreen   # lfs f13,0(r26): 0x007A61D8's on-screen test (the +0xBA0 slot), x
+# DES_ASPECT and DES_HUD changed while playing (port/des_aspect.cpp, "Live"):
+# the cameras built so far, and the render context that holds the HUD's matrix.
+0x0012F074=des_cam_ctor       # stfs f12,0x54(r29): a camera constructor's default aspect; lists the camera
+0x0012F0DC=des_cam_ctor       # stfs f12,0x54(r29): the other camera constructor, the same
+0x000D5B24=des_cam_own        # stfs f0,0x54(r19): 0x000D5980 gives its camera its target's shape; off the list
+0x00CD4854=des_hud_ctx        # rldicl r5,r9,0,32: the 0x3A handler, r5 = the command's first word, r3 = the context
+# DES_ASPECT narrower than 16:9 (16:10): the frustum takes the taller view the picture shows.
+0x0012F19C=des_frustum_tall   # lfs f31,0x54(r4): the camera frustum has read the FOV (f1, scaled) and the shape (f31)
+
+# ChrFollowCam update (0x00122C40).
+0x00123100=des_cam_rate   # k = +0x114
+0x00123164=des_cam_rate   # k = +0x114
+0x00124188=des_cam_rate   # k = +0x158
+0x0012554C=des_cam_rate   # k = +0x19C
+0x001256D4=des_cam_rate   # k = +0x19C
+
+# des_slide_rate (port/des_options.cpp): a character proxy's slide on slopes
+# too steep to stand on, in its velocity update 0x001FE778. The gain is added
+# and the decay applied once a frame, tuned for 30 fps.
+0x001FEAF4=des_slide_rate   # decay 0.65 (0x019D9C40), slide *= decay
+0x001FED50=des_slide_rate   # gain 1.0 (0x019D9C3C), slide += gravity along the slope * gain
+
+# des_air_rate (port/des_options.cpp): in the same update, a proxy in the air keeps
+# 0.95 of its speed across the ground each frame, tuned for 30 fps (docs/28).
+0x001FECA8=des_air_rate   # stfs f12, 0x74(r1): the drag 0.95 (r30 - 0x7DE0) on the stack, splatted next
+
+# des_phys_rate (port/des_options.cpp): DES_PHYS_HZ caps Havok steps a second
+# (default 30); des_phys_kf gives the pose passes the same step; des_rest_gate
+# keeps broken pieces from being taken as at rest before they have fallen.
+0x001D1E64=des_phys_rate  # lbz r28, 0x14(r31): the physics update's skip byte, dt in f31
+0x001EF6D0=des_phys_kf    # fdivs f31, f0, f1: 1/dt for driving bodies to the pose
+0x001DF83C=des_phys_kf    # fdivs f31, f0, f1: the same, second caller
+0x001E2E00=des_rest_gate  # lfs f31, -0x7F80(r30) in 0x001E2D78: the speed under which a broken piece is at rest; only tested after 1/30 s of steps
+0x012D86C4=des_rag_pose_a  # ld r2 after a ragdoll pose reader's transform-to-pose call: bone pose between steps
+0x012D9354=des_rag_pose_b  # the same, second pose reader
+0x0109F2C4=des_body_xform  # last stvx of the hkTransform-to-matrix copy: a moving body's matrix between steps
+0x000112E8=des_body_sample # addi r2 in the stub to Havok's approxTransformAt: r3 = a body's motion, f1 = the time, r5 = out
+0x011B1D6C=des_body_sampled # ld r0 after approxTransformAt's sampler call: des_body_sample's pose over its result
+0x00011768=des_kf_target   # addi r2 in the stub to Havok's hard keyframe: r3 = the pose's position, r4 = rotation, r6 = body
+
+# des_viewer_rate (port/des_options.cpp): the character creation previews'
+# stick steps add the right stick to the yaw and pitch once a frame, tuned
+# for 30 fps. The hook scales the stick (f1, f2) by the frame's 30 Hz steps.
+0x008DA0E0=des_viewer_rate   # stdu r1, -0x290(r1), the first instruction: the face (Edit Appearance)
+0x008DB170=des_viewer_rate   # stdu r1, -0x290(r1), the first instruction: the body
+
+# des_noise_rate (port/des_options.cpp): sound events lose 1% of their radius a
+# frame (radius *= 0.99, 0x018EDC0C) in the list update 0x006A3970.
+0x006A3990=des_noise_rate   # lfs f12, the 0.99, loaded once before the loop
+0x006A2E8C=des_noise_rate   # the same in the single-entry twin 0x006A2E78 (no callers)
+
+# des_fade_rate (port/des_options.cpp): character effect nodes that fade the
+# model by a fixed step a frame (docs/42, 2.4). The hook scales the step by the
+# frame's 30 Hz steps.
+0x0025EB88=des_fade_rate   # lfs f0, 0.05 (0x018D6848): type 16 fading in
+0x0025EC14=des_fade_rate   # lfs f0, 0.05: type 16 fading out (distance mode)
+0x00265C88=des_fade_rate   # lfs f13, 1/30 (0x018D691C): type 14 fading in
+0x0026558C=des_fade_rate   # lfs f13, 1/30: type 14 fading out
+
+# des_net_sync (port/des_options.cpp): remote players (docs/69, "Remote
+# players"). The send counter's reload sets how often this player's position
+# goes out; the move-times-30 product picks a remote's walk or run.
+0x00313B24=des_net_sync   # li r0, 5: PadManipulator's type-1 send counter (+0x198) reload, one packet per 6 frames
+0x0030C2DC=des_net_sync   # lfs f0, -0x7F88(r30): OnPacket's gap is in f12, before its warp tests (a gap of 0 or a speed past the limit)
+0x0030C330=des_net_sync   # fmuls f0, f12, f0: OnPacket's 1.2 * the gap since the last packet, the chase speed's divisor
+0x0030C378=des_net_sync   # addi r5, r1, -0xC0: NetworkManipulator SetMoveVector's entry, v2 = the frame's move
+0x0030C46C=des_net_sync   # fmuls f12, f0, f12: |move| * 30 in NetworkManipulator's SetMoveVector, tested against 0.01/2/6
+
+# des_qwc_local (port/des_options.cpp): DES_NET_TENDENCY=own, the server's world tendency
+# replaced with the player's own (docs/69, "World tendency").
+0x00567E9C=des_qwc_local  # mflr r0: the getQWCData reply's per-area reader (r4 = out, r5 = area), before r4 is tested
+
+# des_net_grade_poll (port/des_options.cpp): DES_NET_RATING_POLL, how often the game asks
+# whether the player's messages were rated (300 s; docs/69, "Message ratings").
+0x0054E934=des_net_grade_poll  # subf r0, r0, r29: seconds since the last getBloodMessageGrade, tested against 300
+
+# des_net_show (port/des_options.cpp): DES_NET_MESSAGES, DES_NET_BLOODSTAINS, DES_NET_GHOSTS = 0 hide
+# other players' messages, bloodstains and ghosts (docs/69, "Showing messages, bloodstains and ghosts").
+0x00562BC4=des_net_show  # mr r21, r3: getBloodMessage parser's entry count
+0x00560904=des_net_show  # mr r18, r3: getReplayList parser's entry count (bloodstains)
+0x003A5CA8=des_net_show  # li r29, 1: the wandering ghost tick starts the next ghost
+0x0054E8C0=des_net_show  # ld r0, 0xc8(r31): scheduler, the bloodstain list's last time
+0x0054E8F8=des_net_show  # ld r0, 0xd0(r31): scheduler, the message list's last time
+0x00558884=des_net_show  # lwz r0, 0x18c(r31): the ghost reply's first count (both counts held to their arrays)
+
+# des_net_replay (port/des_options.cpp): a ghost or bloodstain replay from the server whose frame count
+# does not fit its data is dropped, through the game's own paths (docs/69, "Replays").
+0x00391818=des_net_replay  # cmpwi cr7, r3, 0: a bloodstain's replay after its unpack (length at 0x74(r1))
+0x003A596C=des_net_replay  # cmplwi cr7, r0, 0xfff: a ghost's replay length after its first unpack
+0x003A5EA0=des_net_replay  # cmplwi cr7, r0, 0xfff: the same after its second unpack
+0x003957B8=des_net_replay  # cmpwi cr7, r4, 0: the replay reader's entry (r4 = the data)
+
+# des_net_script (port/des_options.cpp): a script's call to the other players that it repeats every frame goes
+# out at most 30 times a second, as at 30 fps (docs/69, "Script messages at high frame rates").
+0x0053C208=des_net_script  # stdu r1, -0x120(r1): the session's send to everyone (r4 the type, r5 the data, r6 the size)
+
+# des_fx_state (port/des_options.cpp): particle effect (FFX) nodes' state
+# machine in the scene update 0x013B74B8. An emitter repeats by re-entering its
+# own state, at most once an update: 30 times a second at 30 fps, 240 at 240.
+# The hook holds a re-entry until the state has lasted 1/30 s.
+0x013B75A8=des_fx_state   # mr r0, r3: the next state from the state's own transitions (0 = none)
+0x013B7940=des_fx_state   # mr r0, r3: the next state (1) on the paths of templates 0x7E7, 0x835 and 0x849
+0x013B7B9C=des_fx_state   # mr r0, r3: the next state (2) on template 0x7E4's path
+0x013B7CA4=des_fx_state   # mr r0, r3: the next state (2) on template 0x7E7's path
+0x013B7CCC=des_fx_state   # mr r0, r3: the next state (4) on the paths of templates 0x7E4 and 0x7E7
+0x013B75D4=des_fx_state   # stfs f0, 0x94(r31): the new state's time set to 0; takes the part of a frame past 1/30 s
+
+# des_ghost_rate (port/des_options.cpp): wandering ghosts' playback
+# (ReplayManipulator) steps a sample per 10 frames, so above 30 fps ghosts ran;
+# the hooks use 1/(3 dt) frames a sample (docs/69, "Wandering ghosts").
+0x00315030=des_ghost_rate  # li r9, 10: Update's frames to the next sample (+0x1E4)
+0x003147EC=des_ghost_rate  # lfs f12: 10.0, the next sample's move and turn split into per-frame steps
+0x00314ABC=des_ghost_rate  # lfs f12: 30.0, SetMoveVector's step-to-speed factor (walk or run)
+
+# des_stamina_carry (port/des_options.cpp): a dash costs 1 stamina each 0.1 s;
+# the timer is then set to 0, so the part of a frame past 0.1 s was lost and
+# the dash cost less at frame rates that don't divide 0.1 s (docs/28).
+0x00286654=des_stamina_carry   # stw r9, 0x144(r31): the dash timer set to 0 (f13 = the timer, f0 = 0.1); keeps the rest
+
+# des_twist_rate (port/des_options.cpp): moving locked on, the bone turner
+# (0x003D3BC0) eases the lower body's turn against the upper body by a fixed
+# share an update, so above 30 fps a change of direction snapped round; the
+# hook makes it ease as at 30 fps (docs/28, "Locked-on direction changes").
+0x003D42BC=des_twist_rate   # lfs f12, 0x20(r31): the bone's ease share (0.35, the locomotion controller's +0x154)
+
+# des_refpose_rate (port/des_options.cpp): Havok fills a bone whose animation
+# weight is under the skeleton's reference-pose threshold with the T-pose; above
+# 30 fps a clip fading in from 0 spends 20-30 ms under it, and the enemy T-poses
+# for a frame. The hooks scale the threshold so the fade looks as at 30 fps
+# (docs/28, "One-frame T-pose above 30 fps").
+0x00FFDFF8=des_refpose_rate   # lfs f12, 0x20(r23): the threshold, Havok's sample-and-combine on the PPU (0x00FFDD50)
+0x00FFEA68=des_refpose_rate   # lfs f12, 0x20(r24): the same (0x00FFE7C8)
+0x00FFFFE4=des_refpose_rate   # lfs f12, 0x20(r25): the same (0x00FFFCF0)
+0x0100191C=des_refpose_rate   # lfs f13, 0x20(r7): the same, one bone (0x01001650)
+0x01005978=des_refpose_rate   # lfs f0, 0x20(r3): the SPU sample job's copy, stored at the job's +0xC (0x010058F8)
+
+# des_sun_gate (port/des_options.cpp): the sun flare's readers take the probe's
+# count only once label 0x52 has reached the probe's counter; above 30 fps that
+# never happens and the flare keeps a stale count, through walls or gone (issue
+# #290, docs/28, "Sun flare stuck above 30 fps").
+0x003E2DF0=des_sun_gate   # lwz r0, 0(r9): label 0x52, then cmplw r0, r28 (the query's counter, 0x003E2D38)
+0x003E6330=des_sun_gate   # lwz r0, 0(r3): label 0x52, then cmplw r0, r29 (0x003E5750)
+0x003E6518=des_sun_gate   # lwz r0, 0(r3): label 0x52, then cmplw r0, r29 (0x003E6368)
+
+# des_ik_rate (port/des_options.cpp): the foot IK (issue #140, docs/92). The
+# driver 0x002F5B08 and Havok's foot placement solver (0x00FF4DC0) smooth by
+# a fixed amount an update, so above 30 fps the hips and feet settle faster
+# and follow every bump; the hooks make each ease and keep last as at 30 fps.
+0x002F5B14=des_ik_rate   # fmr f30, f1: the driver's dt, kept for the solver's sites in the same call
+0x002F5DB8=des_ik_rate   # lfs f13: 0.2, the pelvis offset's share of the lower foot's error (ease)
+0x002F5CCC=des_ik_rate   # lfs f0, 0x220(r31): 0.6, the pelvis offset kept with neither foot hitting (keep)
+0x00FF5680=des_ik_rate   # lfs f11, 0x68(r12): onOffGain 0.8, the solver's weight eased up (ease)
+0x00FF58CC=des_ik_rate   # lfs f11, 0x68(r12): onOffGain 0.8, the solver's weight eased down (ease)
+0x00FF54D4=des_ik_rate   # fmuls f13: the foot height's step, its two gains' product (0.64; ease)
+
+# des_roll_dir (port/des_options.cpp): DES_ROLLDIR, a roll while locked on goes
+# where the stick points. The roll's start turns the player's facing, and the
+# locked facing update aims at the turned facing for the roll's first 0.3 s.
+0x002FF8F0=des_roll_dir   # extsw r4, r4: script function 110 before bl 0x002EB3E8; r3 = the controller, r4 = k
+0x00301C24=des_roll_dir   # li r4, 0: the same call's other path (k = 0)
+0x0030F734=des_roll_dir   # fadds f1, f1, f0: the locked facing update's yaw to the target; r26 = the controller
+
+# des_roll_tie (port/des_options.cpp): DES_ROLLTIE, a roll toward an exact
+# diagonal when not locked on goes forward (toward the stick), as the game's
+# tie rule means, instead of the side its turn's rounding picks.
+0x0030F2BC=des_roll_tie   # lfs f27, 0xB0(r1): the turn's last load; f30, f31 and f26, f27 = forward, side
+
+# des_kick (port/des_options.cpp): DES_KICK=1, attacking never kicks and the
+# Kick key does. The script asks its function 212 ("the stick was just pushed
+# forward") beside each R1 press to pick the kick; the answer becomes "this R1
+# press was the Kick key's", for the player alone.
+0x00300BAC=des_kick   # lwz r0, -0x7F84(r30): function 212's answer in r10 (both paths); r29 = the controller
+0x00310AA8=des_kick   # stb r17, 0x84(r31): the pad manipulator's slot 0, r17 = R1 down this frame
+
+# des_game_error (port/des_options.cpp): the game's error report goes to the log.
+# On a PS3 it stops the game; here the game goes on with the part that failed
+# (docs/116: NPC talks that end at once when no sound stream starts).
+0x00A9DD58=des_game_error   # stdu r1, -0x80(r1): the report's first instruction; r3 file, r4 line, r5 message
+
+# des_viewport_room (port/des_options.cpp): the viewport command waits for room
+# in HighGraphics' command ring, as the ring's other writers do. The game sleeps
+# 30 us once when the ring is full and then writes anyway (docs/117).
+0x00D229A4=des_viewport_room   # nop after bl usleep(30) in 0x00D22670, then the write; r28 = the ring's control, r31 = put
+
+# des_ring_done_wait (port/des_options.cpp): HighGraphics sleeps until SPU image
+# 2 writes the done word of the job it handed it, instead of polling it in
+# usleep(30) (0x00ACCA20).
+0x00ACCB08=des_ring_done_wait   # stw r0, 0x80(r27): the put is out; r26 = the done word, then cmpwi cr7's branch
+
+# des_coop_hook (port/des_seamless_game.cpp): seamless co-op (docs/146). Nothing
+# changes unless co-op started (DES_SEAMLESS).
+0x0017A4A8=des_coop_hook   # addi r9,r26,0x34 in the load step 0x0017A358: a guest's follow waits for the host, then loads its area
+0x0053B31C=des_coop_hook   # lwz r9,0x9C(r3) in the session's leave 0x0053B300: the host keeps its session
+0x0053E368=des_coop_hook   # bl 0x001A2028 (a byte set while the game loads) in the session event dispatch 0x0053DFD8's member-left case: a leave during a load is taken at once
+0x00467628=des_coop_hook   # cmpwi r4,0, the start of 0x00467628 (r4: the name of a script event the game raises, the session's among them): the co-op log names them
+0x0053C1F8=des_coop_hook   # bl 0x00411FD0 (OnIrregularLeaveSession, "The network connection is unstable") in 0x0053C0E0, a leave the network code calls: the co-op log says why the game left
+0x0053C66C=des_coop_hook   # bl 0x00411FD0 in the session's send 0x0053C208 (more than 1000 messages waiting to go): the same
+0x0053EDAC=des_coop_hook   # bl 0x00411FD0 in the session update 0x0053E578 (the network memory under 64 KB): the same
+0x00540A24=des_coop_hook   # bl 0x00411FD0 in the session's send 0x00540608 (more than 1000 messages waiting to go): the same
+0x00A6B2F8=des_coop_hook   # lwz r11,8(r4) in the game's Lua reader: co-op's edits to the area scripts
+0x00CA15A8=des_coop_hook   # lwz r0,4(r4) in Lua's string reader (getS): co-op's edits to the area scripts
+0x005086F8=des_coop_hook   # cmpwi cr7,r4,0x427F, the event flags' set (r3 flags, r4 flag, r5 value): progress kept for every player
+0x00508C00=des_coop_hook   # stdu in 0x00508C00, a guest's join filling its flag copies (r3 flags): its own world's flags kept
+0x00419DCC=des_coop_hook   # lwz r9,0(r29) after a load's world swap of the flags (bl 0x005098D8): a guest's own world kept
+0x0044C780=des_coop_hook   # ld r0,0x90(r1), the end of WarpNextStageKick: a guest going home loads its own area, where it stood
+0x00299B74=des_coop_hook   # lbz r0,0xE8(r9) in an NPC's setup 0x002999C8 (r24 the mode it came with): a friend notes the NPCs it sets up as the host's
+0x00299BB0=des_coop_hook   # mr r23,r3 in the NPC setup 0x002999C8 (r3 the new character): the same
+0x002C2848=des_coop_hook   # extsh r0,r0 in 0x002C2588, the constructor of an NPC with a model of its own, in a visitor's game: r0 the look its row gives a visitor (+0xEC), before stw r0,0x24(r9): a friend keeps the one a body's game gives
+0x002C32D8=des_coop_hook   # extsh r0,r0 in its twin 0x002C3018: the same
+0x004C9638=des_coop_hook   # bl 0x0026F378 (the player's type) in the talk check 0x004C9600: a friend can talk to the NPCs
+0x004C9C5C=des_coop_hook   # bl 0x0026F378 (the player's type) in the talk check 0x004C9C18: the same
+0x0025CB6C=des_coop_hook   # lwz r9,0x8C(r9) in the area items' add 0x0025CAE8 (the player's type for this area): a friend gets the items too
+0x0025CC34=des_coop_hook   # bl 0x005087C8 (the item's taken flag, r14) in the same add: a friend sees each item as its own world has it
+0x002C9AEC=des_coop_hook   # bl 0x00532108 (message 3: the area characters' places, from a member) in 0x002C9A18: held after a load until the others are in the area
+0x002C98C4=des_coop_hook   # bl 0x00532108 (message 0x21: the area characters' states, from a member) in 0x002C9818: the same
+0x002C9740=des_coop_hook   # bl 0x00532358 (message 4: the area characters' states, from the host) in 0x002C96C0: the same
+0x002C9600=des_coop_hook   # bl 0x00532358 (message 0x26: an area character's place, from the host) in 0x002C9358: the same
+0x002C96A8=des_coop_hook   # bl 0x00532358 in 0x002C9358's loop (message 0x26): the same
+0x002CB178=des_coop_hook   # li r0,0x1D0, 0x002CB178's first: the area sync object set up for a new area (r3); its first share-out is still to come
+0x002CE90C=des_coop_hook   # stw r0,0x90(r9) in 0x002CE2B0: the host's share-out of the area's characters (r9 the object)
+0x002CA45C=des_coop_hook   # xor r0,r11,r10 in 0x002CA418: whether a character is this game's own; the host's claims count before the first share-out
+0x002CE440=des_coop_hook   # after bl 0x002CBB10 in 0x002CE2B0 (the frame's send of message 0x21): the states of this game's characters again after another game's SYNC
+0x0028033C=des_coop_hook   # mr r27,r3 in the HP update 0x002802E0, after its vtable +0x94 call (r27 the base most HP, r31 the character), before the effects' rates: the enemy difficulty's scale
+0x0028B228=des_coop_hook   # mr r7,r26 in the damage handler 0x0028B1D8, after the calculation 0x00285678 and before ApplyDamage (r31 the victim, r29 the attacker, r28 the record, its HP damage at +0x14C): the enemy difficulty's attacks and defenses
+0x002B2984=des_coop_hook   # lwz r9,0x8C(r9) in a corpse's drop add 0x002B2900: a friend gets drops from dead enemies too
+0x0053EA2C=des_coop_hook   # lwz r0,0x8C(r9) in the session update 0x0053E578's check of a joined guest (state 6): one in body form (0) leaves; a friend joins in either form
+0x0043E4E0=des_coop_hook   # mr r3,r4 at the start of SetTextEffect's native (r3: the text's type): a friend's revival waits for its "The Demon Was Destroyed"
+0x002DDAA8=des_coop_hook   # bl 0x0026F378 in a character's draw update 0x002DD920 (r3: the type for its phantom material on or off): a friend whose glow is off is drawn without it
+0x002DDADC=des_coop_hook   # bl 0x0026F378 in the draw update 0x002DD920, for the phantom material's kind (0x000D81D0): a friend draws an NPC of type 4 as the host does
+0x002DDB48=des_coop_hook   # bl 0x0026F378 in the draw update 0x002DD920, compared with 4 (types 3, 4, 10, 11 take another draw path): the same
+0x002DDB90=des_coop_hook   # bl 0x0026F378 in the draw update 0x002DD920, for 0x0025D418: the same
+0x002E1000=des_coop_hook   # bl 0x0026F378 in a character's draw objects' build 0x002E0E60, compared with 4 (no face for a phantom's type): a friend's NPCs of type 4 get their faces
+0x002E0EE0=des_coop_hook   # bl 0x0026F378 in a character's draw objects' build 0x002E0E60 (the phantom draw path's check for type 4; r27 the character): a friend's NPCs of type 4 built as the host builds them, not as phantoms
+0x002E0F28=des_coop_hook   # bl 0x0026F378 in a character's draw objects' build 0x002E0E60 (0x0025D418's type read; r27 the character): a friend's NPCs of type 4 built as the host builds them, not as phantoms
+0x00080E88=des_coop_hook   # cmpwi r5,0, the ghost colour upload 0x00080E88 starting (r3 the ghost manager, r5/r7 the material kinds, r31 the drawn object): a player's own glow colour
+0x0006C860=des_coop_hook   # bl 0x00080E88 in 0x0006C850 returned: kind 2's material back in the ghost manager's table
+0x000E9650=des_coop_hook   # bl 0x0006C908 in the ghost model draw 0x000E8C48 returned (r26 the ghost owner, r31 the drawn object): its own colours before 0x0006DA20 records its constants
+0x00609338=des_coop_hook   # bl 0x0026F378 in a cutscene's copy setup 0x006087B8 returned (r3 the character's type, r31 the copy: +0x70 its draw object, +0xBC the character): the copy drawn with its player's glow and colour
+0x00608F04=des_coop_hook   # bl 0x0026F378 in a cutscene's copy setup 0x006087B8 (the +0x6C draw object's phantom material (0x000DC6E0), the character at the copy's +0xBC): a friend's copy of an NPC of type 4 drawn as the host does
+0x00608F38=des_coop_hook   # bl 0x0026F378 in a cutscene's copy setup 0x006087B8 (the +0x6C draw object's material kind (0x000DC9C8), the character at the copy's +0xBC): a friend's copy of an NPC of type 4 drawn as the host does
+0x00609020=des_coop_hook   # bl 0x0026F378 in a cutscene's copy setup 0x006087B8 (the draw path's check for type 4, the character in r29): a friend's copy of an NPC of type 4 drawn as the host does
+0x00609068=des_coop_hook   # bl 0x0026F378 in a cutscene's copy setup 0x006087B8 (0x0025D418's type read, the character in r29): a friend's copy of an NPC of type 4 drawn as the host does
+0x0060936C=des_coop_hook   # bl 0x0026F378 in a cutscene's copy setup 0x006087B8 (the +0x70 draw object's material kind (0x000D81D0), the character at the copy's +0xBC): a friend's copy of an NPC of type 4 drawn as the host does
+0x0037A3A0=des_coop_hook   # lbz r28,0xB(r9) in an effect's target test 0x0037A340 (SpEffectParam's souls byte; r0 the living's byte, r29 the character): a friend in body form is alive, so a soul-only effect (the Cling Ring's 2013) skips its own character
+0x00272A88=des_coop_hook   # bl 0x0052A610 in an enemy's souls for this game's player (0x00272938; r3 1 for a guest, which halves them): a friend gets the full souls
+0x0044A5E4=des_coop_hook   # bl 0x0052A5B0 (the session's member count) in SetClearBonus's native 0x0044A4B8 (above 0, a boss's souls are cut to 75% for the host, 25% for a blue phantom): everyone gets the full souls
+0x004117E4=des_coop_hook   # bl 0x009204A0 in RecvGlobalQwc's 0x004117C0 (the Nexus script) returned: a friend plays in the host's world tendency
+0x0020FB8C=des_coop_hook   # lbz r0,0xACA(r9) in the save request 0x0020FB78 (0 skips the ask, as on a phantom): a friend's game asked for a save, so its own follows
+0x0020FBB8=des_coop_hook   # lbz r0,0xACA(r9) in the save request 0x0020FBA8: the same
+0x00411958=des_coop_hook   # the nop after bl 0x0044C678 in the scripts' SaveRequest (0x00411930): it asks only for a living player or a soul, so a friend's (a blue phantom's) ask is noted here: its own save follows
+0x004119E0=des_coop_hook   # the same in SaveRequest_Profile (0x004119B8)
+0x002117E8=des_coop_hook   # lbz r0,0xACA(r9) in the save step 0x002117A8 (0 drops the save asked for, as on a phantom): a friend's own save goes through
+0x00211548=des_coop_hook   # stw r29,0xD8(r1) before bl 0x0090E4B0, the character's writer, in the save's build 0x002112F8 (the player's game data: its character's +0x49C): a friend's save has the form it goes home in, not a blue phantom's
+0x00211550=des_coop_hook   # the nop after that bl: the type back
+0x00509678=des_coop_hook   # stdu at the start of the flags' writer 0x00509678 (r3 the flags): a friend's save writes its own world's flags
+
+# des_vram_heap (port/des_vram.cpp): the game's video memory heap (LOCAL) is a constant 248 MB, 8 MB less than a
+# PS3's local memory. With more local memory (PS3_LOCAL_MB: with mods on, or DES_VRAM_MB), it takes that less 8 MB.
+0x0002F270=des_vram_heap   # lis r3,0x0F80 in func_0002F270 (then blr), which func_00023EE8 asks for LOCAL's size
+
+# des_coreres_size (port/des_vram.cpp): the file loader's heap (CORERES) is a constant 12.25 MB, and the loader
+# asks it for a whole file at once (docs/59 1.5). A mod's bigger texture files don't fit, and the load waits
+# forever. With mods on (or DES_CORERES_MB) the heap's three sizes are bigger.
+0x0003B3FC=des_coreres_size   # lis r3,0xC4 in CORERES's creator func_0003B3B8: the size it takes (func_00C35520)
+0x0003B444=des_coreres_size   # lis r5,0xC4: the size its arena is made with (func_00AC7D00)
+0x0003B4B0=des_coreres_size   # lis r5,0xC4: the size the memory manager's ranges record (func_00A361B0)
+
+# des_heap_size (port/des_vram.cpp): with mods on, nine more MemMan heaps get bigger sizes (MAIN, HGSYS, HAVOK, FFX,
+# MO, LUA, MENU, TEMP, DEBUG), from the bigger memory window. Each creator has the same three lis as CORERES's (docs/59 1.1).
+0x0003FBFC=des_heap_size   # MAIN lis r3: the block it takes from the game's memory window
+0x0003FC44=des_heap_size   # MAIN lis r5: its arena's size
+0x0003FCB0=des_heap_size   # MAIN lis r5: the range the memory manager records
+0x00031A14=des_heap_size   # HAVOK lis r3: the block it takes from the game's memory window
+0x00031A5C=des_heap_size   # HAVOK lis r5: its arena's size
+0x00031AC8=des_heap_size   # HAVOK lis r5: the range the memory manager records
+0x0003D7FC=des_heap_size   # HGSYS lis r3: the block it takes from the game's memory window
+0x0003D844=des_heap_size   # HGSYS lis r5: its arena's size
+0x0003D8B0=des_heap_size   # HGSYS lis r5: the range the memory manager records
+0x0003C5FC=des_heap_size   # FFX lis r3: the block it takes from the game's memory window
+0x0003C644=des_heap_size   # FFX lis r5: its arena's size
+0x0003C6B0=des_heap_size   # FFX lis r5: the range the memory manager records
+0x0003167C=des_heap_size   # MO lis r3: the block it takes from the game's memory window
+0x000316C4=des_heap_size   # MO lis r5: its arena's size
+0x00031730=des_heap_size   # MO lis r5: the range the memory manager records
+0x00038FFC=des_heap_size   # LUA lis r3: the block it takes from the game's memory window
+0x00039044=des_heap_size   # LUA lis r5: its arena's size
+0x000390B0=des_heap_size   # LUA lis r5: the range the memory manager records
+0x00041FFC=des_heap_size   # MENU lis r3: the block it takes from the game's memory window
+0x00042044=des_heap_size   # MENU lis r5: its arena's size
+0x000420B0=des_heap_size   # MENU lis r5: the range the memory manager records
+0x00031874=des_heap_size   # TEMP lis r3: the block it takes from the game's memory window
+0x000318BC=des_heap_size   # TEMP lis r5: its arena's size
+0x00031928=des_heap_size   # TEMP lis r5: the range the memory manager records
+0x0003A1FC=des_heap_size   # DEBUG lis r3: the block it takes from the game's memory window
+0x0003A244=des_heap_size   # DEBUG lis r5: its arena's size
+0x0003A2B0=des_heap_size   # DEBUG lis r5: the range the memory manager records
+
+# des_area_hook (port/des_areas.cpp): a new world from a mod (9 to 99) gets the three per-world files the game loads
+# only for the disc's worlds, when the mod has them (docs/184 stage 6d). Each lets its test pass only then.
+0x00145E78=des_area_hook   # cmplwi r0,8 in func_00145DF0: the collision archive (hkxfilebnd) only for worlds up to 8
+0x00145E8C=des_area_hook   # and r9,r0,r9 in func_00145DF0: and only for the worlds in the mask 0x17E
+0x0034E588=des_area_hook   # cmplwi r11,5 in func_0034E338: the NPC talk scripts only for worlds 1 to 6
+0x005157F8=des_area_hook   # cmplwi r31,8 in func_00515728: the effects bank only for worlds up to 8
+0x00515810=des_area_hook   # and r9,r0,r9 in func_00515728: and only for the worlds in the mask 0x17E
+# With a mod's soulbrandt/areas.toml, a new world (9 to 97) loads another world's banks: the world number in their names
+0x003DDE08=des_area_hook   # extsw r5,r5 in func_003DDD28: the world in ds_se_m%02d, the sound effects bank released
+0x003DDE5C=des_area_hook   # extsw r5,r5 in func_003DDD28: the world in ds_bgm_m%02d, the music bank released
+0x003DDFF4=des_area_hook   # extsw r29,r28 in func_003DDF38: the world in ds_se_m%02d, the sound effects bank loaded
+0x003DE04C=des_area_hook   # mr r5,r29 in func_003DDF38: the world in ds_bgm_m%02d, the music bank loaded
+0x0051574C=des_area_hook   # mr r31,r3 in func_00515728: the world whose effects bank loads
+# A save in a world no mod in use gives (7 without the mod that restores it, 9 to 99 without a load list) loads the
+# Nexus instead of failing or starting at the Tutorial; a save in a mod's world that is there loads where it was
+0x001427D4=des_area_hook   # lwz r29,0x30(r9) in func_001425D8: the save's area, loaded next
+0x0018CE48=des_area_hook   # cmplwi r0,8 in func_0018CC88: the title's Load Game takes worlds 1 to 8 only
+0x0018CE50=des_area_hook   # lis r0,0x800 in func_0018CC88: the Tutorial, its fallback for other worlds
+
+# des_limit_hook (port/des_limits.cpp): the game's fixed limits, named when a mod fills one (docs/184 stage 1a). Each
+# only reads registers after its instruction; the game does what it did, except that the two sound bank lines call
+# des_sound_banks.cpp first, which with mods adds 30 bank slots past the game's 16 (docs/184 stage 6b).
+0x002BE174=des_limit_hook   # li r31,-1 in func_002BE008: none of the 64 character type slots is free (r28 the type)
+0x003DF134=des_limit_hook   # cmplwi r0,8998 in func_003DF118: a character sound bank's ID past 8999 (r3 the ID)
+0x003DF2DC=des_limit_hook   # cmpwi r27,0 in func_003DF118: none of the 16 sound bank slots is free (r31 the ID)
+0x005E3CCC=des_limit_hook   # cmpwi r0,511 in func_005E3CA0: the 512 point lights are in use (r0 the count)
+0x005E3EB4=des_limit_hook   # cmpwi r0,511 in func_005E3E88: the same pool, the other kind of light
+
+# des_sound_bank_hook (port/des_sound_banks.cpp): the sound bank slots past the game's 16, with mods (docs/184 stage
+# 6b); with the game's 30 bank sets they do nothing.
+0x003DE9C8=des_sound_bank_hook   # cmplwi r0,8998 in func_003DE9B0 (release): an ID in a slot past 16 is released there (r3 the ID)
+0x003DEC20=des_sound_bank_hook   # lwz r3,0x14(r31) in func_003DEBD8, the sound module's teardown: the slots past 16 go too (r31 the object)
+0x003DEF18=des_sound_bank_hook   # lwz r3,0x14(r31) in func_003DEED0, its other teardown: the same
+
+# des_chr_types_hook (port/des_chr_types.cpp): the character type slots past the game's 64, with mods (docs/184 stage
+# 6a); without them, or with the game's heap sizes, only the test knob DES_CHR_TYPES_FILL acts.
+0x002BE118=des_chr_types_hook   # cmpwi cr7,r0,0 in func_002BE008 (make a type): a slot's test; the last one, taken, moves its type here (r31 the slot)
+0x002BE380=des_chr_types_hook   # bne cr7 in func_002BE330, after its walk: the types here are asked whether their files have loaded (r29 the manager)
+0x002BE430=des_chr_types_hook   # bdnz in func_002BE3A0 (make the manager): its 64 slots are empty, and those here too (r31 the manager)
+0x002BE4E4=des_chr_types_hook   # cmpwi cr7,r28,0 in func_002BE458 (take a type out), after its walk: a type here leaves (r28 the type)
+
+# des_point_lights_hook (port/des_point_lights.cpp): point lights past the game's 512, with mods (docs/184 stage 6c):
+# a second pool of 512 for a full one, run by the game's own code; without mods only the test knob
+# DES_POINT_LIGHTS_FILL acts. The makers' tests (0x005E3CCC, 0x005E3EB4 above and 0x005E40DC here) go through
+# des_limit_hook, which calls des_point_lights.cpp first.
+0x005E40DC=des_limit_hook   # cmpwi r0,511 in func_005E40B0: the third kind of light; the 512 in use (r0 the count)
+0x005E3F60=des_point_lights_hook   # cmplwi r4,511 in func_005E3F58 (a light's drawing object): a handle past 512 reads the second pool (r3 the pool)
+0x005E3C6C=des_point_lights_hook   # cmplwi r4,511 in func_005E3C58 (update a light): the same
+0x005E3F90=des_point_lights_hook   # cmplwi r4,511 in func_005E3F90 (take a light out): the same, and its handle is free
+0x005E3DD4=des_point_lights_hook   # stw r0,0x6414(r27) in func_005E3D70 (make the pool): a new pool has no second one (r27 the pool)
+0x005E423C=des_point_lights_hook   # stw r0,0x6414(r27) in func_005E41D8, its other constructor: the same
+0x005E431C=des_point_lights_hook   # lwz r3,0x6414(r3) in func_005E42F0 (the pool goes): the second pool's lights go too (r28 the pool)
+0x005E440C=des_point_lights_hook   # lwz r3,0x6414(r3) in func_005E43E0, another destructor: the same
+0x005E4500=des_point_lights_hook   # lwz r3,0x6414(r3) in func_005E44D0, the deleting one: the same (r27 the pool)

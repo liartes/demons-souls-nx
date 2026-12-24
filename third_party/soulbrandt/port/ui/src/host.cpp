@@ -1,0 +1,597 @@
+// The UI's connection to the game (see host.hpp): the RmlUi context, the embedded files and fonts, the scale, and the
+// renderer that draws the documents over the finished game frame just before Present (renderer.hpp): RmlUi's
+// renderer on the game's D3D12 device and queue (render_d3d12.cpp), or on Windows, for one release, D3D11On12 as
+// before (render_d3d11.cpp, DES_UI_RENDER=d3d11). Images are decoded with stb_image. Adapted for Demon's Souls from
+// FFCCEOT-Recomp's host.cpp (GL3 in an SDL window).
+#include "host.hpp"
+
+#include "button_art.hpp"
+#include "mouse.hpp"
+#include "perf_overlay.hpp"
+#include "portable.hpp"
+#include "renderer.hpp"
+#include "settings.hpp"
+#include "souls_model.hpp"
+#include "text_fonts.hpp"
+#include "ui_assets.hpp"
+
+#ifdef _WIN32
+#include "RmlUi_Platform_Win32.h"
+#else
+#include <SDL3/SDL.h>
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace ui::host {
+namespace {
+
+void log_message(Rml::Log::Type type, const Rml::String& message) {
+    if (type <= Rml::Log::LT_WARNING) std::fprintf(stderr, "[ui] %s\n", message.c_str());
+}
+
+std::string normalize(const std::string& path);
+
+// add_png's images, by source.
+std::mutex sPngLock;
+std::map<std::string, std::vector<uint8_t>, std::less<>> sPngs;
+
+// An image by source: add_png's, else one of the UI's own (res/img, embedded), by its path from a style sheet.
+bool find_png(const Rml::String& source, std::vector<unsigned char>& file) {
+    {
+        std::lock_guard<std::mutex> lock(sPngLock);
+        if (const auto it = sPngs.find(source); it != sPngs.end()) {
+            file = it->second;
+            return true;
+        }
+    }
+    const Asset* a = find_asset(normalize(source));
+    if (!a) return false;
+    file.assign(a->data, a->data + a->size);
+    return true;
+}
+
+// ---- What differs by platform: RmlUi's system interface (time, cursor, clipboard, IME), the window's DPI and the
+// renderers there are ----
+
+void* sWindow = nullptr;  // the game's window: an HWND on Windows, an SDL_Window* elsewhere
+Rml::String sCursorName;  // the cursor RmlUi asked for last (the render thread)
+
+#ifdef _WIN32
+
+// RmlUi's Win32 system interface, with its warnings and errors printed and the two diagonal resize cursors it lacks
+// (the HUD editor's corners).
+class System final : public SystemInterface_Win32 {
+public:
+    explicit System(void* window) : mWindow(static_cast<HWND>(window)) { SetWindow(mWindow); }
+    bool LogMessage(Rml::Log::Type type, const Rml::String& message) override {
+        log_message(type, message);
+        return true;
+    }
+    void SetMouseCursor(const Rml::String& name) override {
+        sCursorName = name;
+        HCURSOR cursor = nullptr;
+        if (name == "nwse-resize") cursor = LoadCursor(nullptr, IDC_SIZENWSE);
+        else if (name == "nesw-resize") cursor = LoadCursor(nullptr, IDC_SIZENESW);
+        if (!cursor || !mWindow) {
+            SystemInterface_Win32::SetMouseCursor(name);
+            return;
+        }
+        SetCursor(cursor);
+        SetClassLongPtrA(mWindow, GCLP_HCURSOR, (LONG_PTR)cursor);  // (as the base does)
+    }
+
+private:
+    HWND mWindow = nullptr;
+};
+
+unsigned dpi_of_window() {
+    using DpiFn = UINT(WINAPI*)(HWND);  // (Windows 10 1607; by name, as the build targets older headers)
+    static const auto get_dpi =
+        reinterpret_cast<DpiFn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow")));
+    return sWindow && get_dpi ? get_dpi(static_cast<HWND>(sWindow)) : 0;
+}
+
+// D3D12, or D3D11On12 with DES_UI_RENDER=d3d11; the other one if the one asked for cannot start.
+std::unique_ptr<Renderer> make_renderer(void* device, void* queue) {
+    const char* v = std::getenv("DES_UI_RENDER");
+#if defined(PS3RECOMP_RSX_HAL)
+    if (v && same_name(v, "gpu")) {  // (render_gpu.cpp: the same drawing through the GPU layer)
+        if (std::unique_ptr<Renderer> r = gpu::create_d3d12(device, queue, find_png)) {
+            std::fprintf(stderr, "[ui] the menus draw through the GPU layer\n");
+            return r;
+        }
+        std::fprintf(stderr, "[ui] the menus' GPU-layer renderer could not start: trying D3D12\n");
+    }
+#endif
+    const bool old = v && same_name(v, "d3d11");
+    std::unique_ptr<Renderer> r = old ? d3d11::create(device, queue, find_png) : d3d12::create(device, queue, find_png);
+    bool used_old = old;
+    if (!r) {
+        std::fprintf(stderr, "[ui] the menus' %s renderer could not start: trying %s\n", old ? "D3D11" : "D3D12",
+                     old ? "D3D12" : "D3D11");
+        r = old ? d3d12::create(device, queue, find_png) : d3d11::create(device, queue, find_png);
+        used_old = !old;
+    }
+    if (r && used_old) std::fprintf(stderr, "[ui] the menus draw through D3D11On12\n");
+    return r;
+}
+
+#else
+
+// RmlUi's system interface: the time, its warnings and errors printed, and the cursor's shape (set on the window's
+// thread, mouse_sdl.cpp). The clipboard is RmlUi's own (within the game).
+class System final : public Rml::SystemInterface {
+public:
+    explicit System(void*) {}
+    double GetElapsedTime() override {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - mStart).count();
+    }
+    bool LogMessage(Rml::Log::Type type, const Rml::String& message) override {
+        log_message(type, message);
+        return true;
+    }
+    void SetMouseCursor(const Rml::String& name) override {
+        sCursorName = name;
+        int shape = SDL_SYSTEM_CURSOR_DEFAULT;
+        if (name == "pointer") shape = SDL_SYSTEM_CURSOR_POINTER;
+        else if (name == "text") shape = SDL_SYSTEM_CURSOR_TEXT;
+        else if (name == "move" || name.rfind("rmlui-scroll", 0) == 0) shape = SDL_SYSTEM_CURSOR_MOVE;
+        else if (name == "resize" || name == "nwse-resize") shape = SDL_SYSTEM_CURSOR_NWSE_RESIZE;
+        else if (name == "nesw-resize") shape = SDL_SYSTEM_CURSOR_NESW_RESIZE;
+        else if (name == "cross") shape = SDL_SYSTEM_CURSOR_CROSSHAIR;
+        else if (name == "unavailable") shape = SDL_SYSTEM_CURSOR_NOT_ALLOWED;
+        mouse::set_cursor(shape);
+    }
+
+private:
+    const std::chrono::steady_clock::time_point mStart = std::chrono::steady_clock::now();
+};
+
+// The desktop's scale for the window's display, as dots per inch (96 at 100%), as GetDpiForWindow gives on Windows.
+// (SDL3 has no physical DPI; SDL2's was the screen's size in millimetres, which the desktop's scale never followed.)
+unsigned dpi_of_window() {
+    const float dpi = sWindow ? 96.f * SDL_GetWindowDisplayScale(static_cast<SDL_Window*>(sWindow)) : 0.f;
+    if (dpi < 48.f || dpi > 480.f) return 0;
+    return unsigned(dpi + 0.5f);
+}
+
+#if defined(DES_UI_NO_D3D12)
+// (A Mac: no D3D12 device ever comes here. The menus start on the new path's device instead, init with a maker.)
+std::unique_ptr<Renderer> make_renderer(void*, void*) { return nullptr; }
+#else
+std::unique_ptr<Renderer> make_renderer(void* device, void* queue) { return d3d12::create(device, queue, find_png); }
+#endif
+
+#endif
+
+// ---- The same everywhere ----
+
+// The UI's scale, before the UI scale setting: what the window holds, as the game's own menus and HUD grow with the
+// window. The same everywhere (the setup screens, the start screen, the menus in the game), so nothing changes size
+// when one closes and another opens, as at Play. The display's scale (its DPI) no longer counts: it gave the start
+// screen's logo and choices small in the middle of its smoke on a 1440p display at 100%, and the game's menus another
+// size than the start screen's.
+//
+// In quarter steps rounded down, so the documents always have at least 960 x 720 dp (1080p 1.5, a maximised 1440p
+// window 1.75), and a window drag lays them out again only every 180 px. Text is drawn at whole pixel sizes, so no
+// step blurs it.
+//
+// A document that needs more width than that (the menus are laid out for 1280 dp: set_room) is never scaled past what
+// the window holds of its width, after the UI scale setting (render). The same for one that needs more height
+// (set_room_height): the start screen, whose choices would otherwise run into its lines at the foot at 125% and up.
+float base_scale(int width, int height, unsigned dpi) {
+    if (width <= 0 || height <= 0) return std::max(1.0f, float(dpi) / 96.0f);  // (not known yet: the display's)
+    const float fit = std::floor(std::min(float(width) / 960.0f, float(height) / 720.0f) * 4.0f) / 4.0f;
+    return std::clamp(fit, 0.5f, 4.0f);
+}
+
+// "res/rml/../fonts/x.ttf" -> "res/fonts/x.ttf"
+std::string normalize(const std::string& path) {
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos <= path.size()) {
+        size_t slash = path.find('/', pos);
+        if (slash == std::string::npos) slash = path.size();
+        const std::string part = path.substr(pos, slash - pos);
+        if (part == "..") {
+            if (!parts.empty()) parts.pop_back();
+        } else if (!part.empty() && part != ".") {
+            parts.push_back(part);
+        }
+        pos = slash + 1;
+    }
+    std::string out;
+    for (const std::string& p : parts) out += (out.empty() ? "" : "/") + p;
+    return out;
+}
+
+// Serves the embedded UI files to RmlUi.
+class EmbeddedFiles final : public Rml::FileInterface {
+    struct Handle {
+        const Asset* asset;
+        size_t pos;
+    };
+
+public:
+    Rml::FileHandle Open(const Rml::String& path) override {
+        const Asset* a = find_asset(normalize(path));
+        if (!a) return 0;
+        return reinterpret_cast<Rml::FileHandle>(new Handle{a, 0});
+    }
+    void Close(Rml::FileHandle file) override { delete reinterpret_cast<Handle*>(file); }
+    size_t Read(void* buffer, size_t size, Rml::FileHandle file) override {
+        auto* f = reinterpret_cast<Handle*>(file);
+        const size_t n = std::min(size, f->asset->size - f->pos);
+        std::memcpy(buffer, f->asset->data + f->pos, n);
+        f->pos += n;
+        return n;
+    }
+    bool Seek(Rml::FileHandle file, long offset, int origin) override {
+        auto* f = reinterpret_cast<Handle*>(file);
+        const long base = origin == SEEK_SET ? 0 : origin == SEEK_CUR ? long(f->pos) : long(f->asset->size);
+        const long p = base + offset;
+        if (p < 0 || size_t(p) > f->asset->size) return false;
+        f->pos = size_t(p);
+        return true;
+    }
+    size_t Tell(Rml::FileHandle file) override { return reinterpret_cast<Handle*>(file)->pos; }
+};
+
+struct State {
+    EmbeddedFiles files;
+    std::unique_ptr<System> system;
+    std::unique_ptr<Renderer> renderer;
+    Rml::Context* rml = nullptr;
+    float ui_scale = 0.0f;
+    float room = 0.0f;  // set_room
+    float room_height = 0.0f;  // set_room_height
+    bool initialised = false;
+    int pointer_x = 0, pointer_y = 0;  // set_pointer
+    bool pointer_inside = false, cursor_wanted = false;
+    int game_mode = 0, game_x = 0, game_y = 0;  // set_game_pointer
+};
+State s;
+
+float to_float(const char* v, float fallback, float lo, float hi) {
+    char* end = nullptr;
+    const float f = v && *v ? std::strtof(v, &end) : fallback;
+    return end && *end ? fallback : std::clamp(f, lo, hi);
+}
+
+float env_float(const char* name, float fallback, float lo, float hi) {
+    return to_float(std::getenv(name), fallback, lo, hi);
+}
+
+// A row of Settings > Interface, as it is now (the environment's value when it was set there).
+std::string row_value(const char* key) {
+    return settings::pinned(key) ? settings::pinned_value(key) : settings::get(key);
+}
+
+bool row_on(const char* key) {
+    const std::string v = row_value(key);
+    return !v.empty() && v != "0";
+}
+
+// The sword its row chose (Cursor sword, DES_CURSOR_SWORD): a name that is not one of them is the first of the list.
+std::string cursor_sword() {
+    const std::string v = row_value("DES_CURSOR_SWORD");
+    return ui::models::is_sword(v) ? v : ui::models::swords().front().name;
+}
+
+// One of the game's swords as the cursor (docs/112): over everything, its tip at the pointer, while a document is
+// up and RmlUi would show the arrow or the hand there, or over a menu of the game (set_game_pointer, docs/114); the
+// system's cursor is hidden meanwhile (mouse.cpp), and while the game's menu has hidden the pointer. Its row,
+// Sword cursor (DES_CURSOR3D), off keeps the system's arrow; Cursor size (DES_CURSOR_SIZE) is the sword's length in dp
+// (64). Knob: DES_CURSOR_SPIN a turn about its blade, in degrees a second (0, still).
+void draw_cursor() {
+    const bool on = row_on("DES_CURSOR3D");
+    const float size = to_float(row_value("DES_CURSOR_SIZE").c_str(), 64.f, 16.f, 512.f);
+    static const auto start = std::chrono::steady_clock::now();
+    const bool arrow = sCursorName.empty() || sCursorName == "default" || sCursorName == "auto" ||
+                       sCursorName == "arrow" || sCursorName == "pointer";
+    bool drawn = false;
+    const bool game = s.game_mode == 1 && !s.cursor_wanted;
+    if (on && ((s.cursor_wanted && s.pointer_inside && arrow) || game)) {
+        const std::string sword = cursor_sword();
+        if (const ui::models::Model* m = ui::models::get(sword)) {
+            float lo[3], hi[3];
+            ui::models::bounds(*m, lo, hi);
+            const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            const double turn = std::fmod(double(ui::models::spin(sword)) * t, 360.0);
+            const ui::models::Look look = ui::models::look(sword, float(turn));
+            ModelView v;
+            std::memcpy(v.rotation, look.rotation, sizeof v.rotation);
+            v.pivot[1] = lo[1];  // the tip: the blade lies along -Y
+            v.at[0] = float(game ? s.game_x : s.pointer_x);
+            v.at[1] = float(game ? s.game_y : s.pointer_y);
+            v.scale = hi[1] > lo[1] ? size * s.rml->GetDensityIndependentPixelRatio() / (hi[1] - lo[1]) : 0.f;
+            drawn = v.scale > 0.f && s.renderer->draw_model(sword.c_str(), v);
+        }
+    }
+    mouse::set_own_cursor(drawn || (s.game_mode == 2 && !s.cursor_wanted));
+}
+
+// The crystal lizard dancing in the bottom right corner (above the start screen's footer) while a document is up,
+// unless its row, Crystal lizard (DES_UI_LIZARD), is off: a box of DES_UI_LIZARD_SIZE dp (160), turning
+// DES_UI_LIZARD_SPIN degrees a second (30). In a document it is an element's decorator, shader("model:lizard")
+// (docs/112). Not over a box that keeps the corner clear (class keep-clear: the Seamless co-op box, as tall as the
+// players in the session).
+void draw_lizard(int width, int height) {
+    const bool on = row_on("DES_UI_LIZARD");
+    static const float size = env_float("DES_UI_LIZARD_SIZE", 160.f, 32.f, 2048.f);
+    static const auto start = std::chrono::steady_clock::now();
+    if (!on || !s.cursor_wanted) return;
+    const float dp = s.rml->GetDensityIndependentPixelRatio(), px = size * dp, spin = ui::models::spin("lizard");
+    ModelView v;
+    v.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::memcpy(v.rotation, ui::models::look("lizard", float(std::fmod(double(spin) * v.time, 360.0))).rotation,
+                sizeof v.rotation);
+    v.turning = spin != 0.f;
+    v.at[0] = float(width) - px - 40.f * dp;
+    v.at[1] = float(height) - px - 88.f * dp;
+    v.size[0] = v.size[1] = px;
+    for (int i = 0; i < s.rml->GetNumDocuments(); ++i) {
+        Rml::ElementDocument* d = s.rml->GetDocument(i);
+        if (!d || !d->IsVisible()) continue;
+        Rml::ElementList boxes;
+        d->QuerySelectorAll(boxes, ".keep-clear");
+        for (Rml::Element* e : boxes) {
+            if (!e->IsVisible(true)) continue;
+            const Rml::Vector2f o = e->GetAbsoluteOffset(Rml::BoxArea::Border);
+            const Rml::Vector2f z = e->GetBox().GetSize(Rml::BoxArea::Border);
+            if (o.x < v.at[0] + px && o.x + z.x > v.at[0] && o.y < v.at[1] + px && o.y + z.y > v.at[1]) return;
+        }
+    }
+    s.renderer->draw_model("lizard", v);
+}
+
+void load_fonts() {
+    using Rml::Style::FontStyle;
+    using Rml::Style::FontWeight;
+    struct Font {
+        const char* file;
+        const char* family;
+        FontWeight weight;
+        bool fallback;
+        FontStyle style = FontStyle::Normal;
+    };
+    for (const Font& f : {Font{"res/fonts/AlegreyaSans-Regular.ttf", "Alegreya Sans", FontWeight::Normal, true},
+                          Font{"res/fonts/AlegreyaSans-Bold.ttf", "Alegreya Sans", FontWeight::Bold, false},
+                          Font{"res/fonts/Cinzel.ttf", "Cinzel", FontWeight::Auto, false},
+                          // (the DeS UI look's text: looks.hpp)
+                          Font{"res/fonts/OldStandard-Regular.ttf", "Old Standard TT", FontWeight::Normal, false},
+                          Font{"res/fonts/OldStandard-Bold.ttf", "Old Standard TT", FontWeight::Bold, false},
+                          Font{"res/fonts/OldStandard-Italic.ttf", "Old Standard TT", FontWeight::Normal, false,
+                               FontStyle::Italic},
+                          Font{"res/fonts/MaterialSymbolsRounded-Regular.ttf", "Material Symbols Rounded",
+                               FontWeight::Auto, false}}) {
+        const Asset* a = find_asset(f.file);
+        if (!a || !Rml::LoadFontFace({reinterpret_cast<const Rml::byte*>(a->data), a->size}, f.family, f.style,
+                                     f.weight, f.fallback))
+            std::fprintf(stderr, "[ui] cannot load font %s\n", f.file);
+    }
+}
+
+// 32-bit BMP, bottom-up, from RGBA rows.
+bool write_bmp(const char* path, const unsigned char* rgba, int width, int height, size_t pitch) {
+    FILE* f = std::fopen(path, "wb");
+    if (!f) return false;
+    const unsigned image = unsigned(width) * unsigned(height) * 4u;
+    unsigned char header[54] = {'B', 'M'};
+    auto put32 = [&](int at, unsigned v) {
+        header[at] = (unsigned char)v;
+        header[at + 1] = (unsigned char)(v >> 8);
+        header[at + 2] = (unsigned char)(v >> 16);
+        header[at + 3] = (unsigned char)(v >> 24);
+    };
+    put32(2, 54 + image);
+    put32(10, 54);
+    put32(14, 40);
+    put32(18, unsigned(width));
+    put32(22, unsigned(height));
+    header[26] = 1;
+    header[28] = 32;
+    put32(34, image);
+    std::fwrite(header, 1, sizeof header, f);
+    std::vector<unsigned char> row(size_t(width) * 4);
+    for (int y = height - 1; y >= 0; y--) {
+        const unsigned char* src = rgba + size_t(y) * pitch;
+        for (int x = 0; x < width; x++) {
+            row[x * 4 + 0] = src[x * 4 + 2];
+            row[x * 4 + 1] = src[x * 4 + 1];
+            row[x * 4 + 2] = src[x * 4 + 0];
+            row[x * 4 + 3] = 255;
+        }
+        std::fwrite(row.data(), 1, row.size(), f);
+    }
+    std::fclose(f);
+    return true;
+}
+
+void shot(void* back_buffer, unsigned index, int width, int height, const char* path) {
+    std::vector<unsigned char> rgba;
+    const bool ok = s.renderer->read_back(back_buffer, index, width, height, rgba) &&
+                    write_bmp(path, rgba.data(), width, height, size_t(width) * 4);
+    std::fprintf(stderr, "[ui] DES_UI_SHOT: %s %s\n", ok ? "wrote" : "could not write", path);
+}
+
+}  // namespace
+
+bool init(void* d3d12_device, void* d3d12_queue, void* hwnd, int width, int height) {
+    if (s.initialised) return true;
+    if (!d3d12_device || !d3d12_queue) return false;
+    s.renderer = make_renderer(d3d12_device, d3d12_queue);
+    if (!s.renderer) {
+        std::fprintf(stderr, "[ui] the menu's renderer could not start: the menu is unavailable\n");
+        return false;
+    }
+    sWindow = hwnd;
+    s.system = std::make_unique<System>(hwnd);
+    Rml::SetFileInterface(&s.files);
+    Rml::SetSystemInterface(s.system.get());
+    Rml::SetRenderInterface(s.renderer->rml());
+    if (!Rml::Initialise()) {
+        shutdown();
+        return false;
+    }
+    load_fonts();
+    button_art::install();
+    perf::install();
+    s.rml = Rml::CreateContext("main", {std::max(width, 1), std::max(height, 1)});
+    if (!s.rml) {
+        shutdown();
+        return false;
+    }
+    s.initialised = true;
+    return true;
+}
+
+void shutdown() {
+    if (s.rml || s.initialised) {
+        Rml::Shutdown();
+        s.rml = nullptr;
+        forget_text_fonts();  // (the system's fonts went with RmlUi: text_fonts.cpp)
+    }
+    s.renderer.reset();
+    s.system.reset();
+    s.initialised = false;
+}
+
+void release_buffers() {
+    if (s.initialised) s.renderer->release_back_buffers();
+}
+
+bool is_initialized() { return s.initialised; }
+Rml::Context* context() { return s.rml; }
+void* window() { return sWindow; }
+
+void set_ui_scale(float scale) { s.ui_scale = std::clamp(scale, 0.0f, 4.0f); }
+void set_hdr(float scale, bool srgb) {
+    if (s.renderer) s.renderer->set_hdr(scale, srgb);
+}
+void set_room(float dp) { s.room = std::max(0.0f, dp); }
+void set_room_height(float dp) { s.room_height = std::max(0.0f, dp); }
+
+unsigned window_dpi() { return dpi_of_window(); }
+
+// After a change of the dp ratio. RmlUi works a length out again only where it is written in dp: one taken from a
+// variable (var(--space-md), most of the theme's sizes) keeps its old size. A document given a new copy of its style
+// sheet works every property out again, the variables' too.
+static void restyle_documents() {
+    static const Rml::StyleSheetContainer kNothing;
+    for (int i = 0; i < s.rml->GetNumDocuments(); ++i) {
+        Rml::ElementDocument* doc = s.rml->GetDocument(i);
+        if (const Rml::StyleSheetContainer* sheet = doc ? doc->GetStyleSheetContainer() : nullptr)
+            doc->SetStyleSheetContainer(sheet->CombineStyleSheetContainer(kNothing));
+    }
+}
+
+void render(void* back_buffer, unsigned index, int width, int height, const char* shot_path) {
+    if (!s.initialised) return;
+    if (s.rml->GetDimensions() != Rml::Vector2i{width, height}) s.rml->SetDimensions({width, height});
+    const float base = base_scale(width, height, window_dpi());
+    float ratio = (s.ui_scale > 0.0f ? s.ui_scale : 1.0f) * base;
+    if (s.room > 0.0f) ratio = std::min(ratio, std::max(0.5f, std::floor(float(width) / s.room * 16.0f) / 16.0f));
+    if (s.room_height > 0.0f)
+        ratio = std::min(ratio, std::max(0.5f, std::floor(float(height) / s.room_height * 16.0f) / 16.0f));
+    if (ratio != s.rml->GetDensityIndependentPixelRatio()) {
+        s.rml->SetDensityIndependentPixelRatio(ratio);
+        restyle_documents();
+    }
+    s.rml->Update();
+    if (!s.renderer->begin_frame(back_buffer, index, width, height)) return;
+    s.rml->Render();
+    draw_lizard(width, height);
+    draw_cursor();
+    s.renderer->end_frame();
+    if (shot_path) shot(back_buffer, index, width, height, shot_path);
+}
+
+void set_pointer(int x, int y, bool inside) {
+    s.pointer_x = x;
+    s.pointer_y = y;
+    s.pointer_inside = inside;
+}
+
+void set_game_pointer(int mode, int x, int y) {
+    s.game_mode = mode;
+    s.game_x = x;
+    s.game_y = y;
+}
+
+void set_cursor_wanted(bool wanted) {
+    if (wanted && !s.cursor_wanted) s.pointer_inside = false;  // (where it was when the last document closed: not now)
+    s.cursor_wanted = wanted;
+}
+
+void screenshot(void* back_buffer, unsigned index, int width, int height, const char* shot_path) {
+    if (s.initialised) shot(back_buffer, index, width, height, shot_path);
+}
+
+bool capture(void* back_buffer, unsigned index, int width, int height, std::vector<unsigned char>& rgba) {
+    return s.initialised && width > 0 && height > 0 && s.renderer->read_back(back_buffer, index, width, height, rgba);
+}
+
+void set_input_type(InputType) {}
+
+bool animations_enabled() {
+    static const bool enabled = !std::getenv("DES_UI_NO_ANIM");
+    return enabled;
+}
+
+void add_png(const std::string& source, const void* png, size_t size) {
+    if (!png || !size) return;
+    const auto* b = static_cast<const uint8_t*>(png);
+    std::lock_guard<std::mutex> lock(sPngLock);
+    sPngs[source].assign(b, b + size);
+}
+
+}  // namespace ui::host
+
+#if defined(PS3RECOMP_RSX_HAL)
+namespace ui::host {
+
+// init's steps with the caller's renderer.
+bool init(const std::function<std::unique_ptr<Renderer>(ImageSource images)>& make, void* hwnd, int width, int height) {
+    if (s.initialised) return true;
+    if (!make) return false;
+    s.renderer = make(find_png);
+    if (!s.renderer) {
+        std::fprintf(stderr, "[ui] the menu's renderer could not start: the menu is unavailable\n");
+        return false;
+    }
+    sWindow = hwnd;
+    s.system = std::make_unique<System>(hwnd);
+    Rml::SetFileInterface(&s.files);
+    Rml::SetSystemInterface(s.system.get());
+    Rml::SetRenderInterface(s.renderer->rml());
+    if (!Rml::Initialise()) {
+        shutdown();
+        return false;
+    }
+    load_fonts();
+    button_art::install();
+    perf::install();
+    s.rml = Rml::CreateContext("main", {std::max(width, 1), std::max(height, 1)});
+    if (!s.rml) {
+        shutdown();
+        return false;
+    }
+    s.initialised = true;
+    return true;
+}
+
+}  // namespace ui::host
+#endif

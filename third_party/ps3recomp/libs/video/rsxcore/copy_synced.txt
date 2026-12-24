@@ -1,0 +1,21 @@
+# Commits that changed today's renderer (libs/video/rsx_d3d12_backend.c) after
+# copy_manifest.txt's base, already dealt with in the copies (tools/des/core_sync.sh
+# in the port leaves them out). One line each: <full commit> ported|n/a <note>.
+# For a merged pull request, the merge commit (core_sync lists first parents).
+3550beba6082601f44955eabf2486e47492fbcb2 ported #208: depth clip (rsx_cull_key bit 3, rsxc_pipeline depth_clip) and border colours (rsxc_targets, rsxc_record2, rsxc_state), in the same pull request
+c262d0f948e920940534d88956fe24bfa72534e0 ported #210: the fetch ring grows (vf_grow in rsxc_writeback, s_vf_short in rsxc_state, rsxc_vertex and uvc_table in rsxc_fp, the frame end in rsxc_frame, rc_ring_old[2]), in the same pull request
+0804616e0f7c60d231849e96047fb2fa06c9c40d ported #213: the deferred occlusion store (zq_finish's pending batch in rsxc_zpass, the batch start in rsxc_frame), in the same pull request
+5143c2742bd62150bdb0415048f357b7a39f5c15 ported #214: a closing window's display check keeps its HDR state (rsxc_hdr, rsxc_display_win, rsxc_display_none, rsxc_display.h), in the same pull request
+d5f78243d3e72ddf570a03dbc2f55dfb51192185 ported #215: copy-once (the table and page sets in rsxc_state, vfo_* and the 2D write hook in rsxc_vertex, vfo_next at the ring reset in rsxc_frame), in the same pull request
+52ba08c9a680680270d9a3dd409829e114e333f6 ported #189: SMAA keeps its edges at + 3, out of the edge pass's window (the core had it first, step C8b: rsxc_post smaa_draw)
+9b7ff1de71c7ead99a4978d9566136c94ad52f06 ported #190: the FP constant memo copies nothing for a program without constants (the core had it first: rsxc_targets fpk_extract_at)
+7bbd00e2da9ae0b6765bdb0b0758f94b9ab6c942 ported #275: triangle lists on the GPU fetch path (vf_tri_list and upload_strip_vp_fetch kind 2, with s_ix_carry shared by both paths, in rsxc_vertex; the TRIANGLES case and merge_strip in rsxc_record2), in the same pull request
+948c603924d043c0ed0c236dfe96712098a9e54f ported #288: ZPASS counts scaled at any scale other than 1 (zq_finish in rsxc_zpass), in the same pull request
+b0ad491abfec5a98cbd93ce6d54bde423ceb86ce ported #293: below 100%, clamped draws read their mipmapped textures at the 1x level of detail (dr_lod_pct and samp_key_lod, the key and sampler in vp_sampler_table_key, the RSX_SAMP_SAME memo in rsxc_targets.inc), in the same pull request
+04184931b20faa9e4d3dca44e31784f9521fd7b7 ported #305: the clamp's least margin for art drawn larger than 1:1 (fp_inject_uvclamp in rsxc_shader and rsxc_fp, uvclamp_margin in rsxc_targets, redone per unit in rsxc_frame), in the same pull request
+b46cb5f5d39969977e675dcd2d55319c95eadbbb ported #305: the merge of 04184931 (above), ported in the same pull request
+f5c8e6a0c0ba7cc3c9cad0b1c33aabed5c49c230 ported SDL3 off Windows: the vkd3d window's SDL3 calls (events, keys, mouse, displays, fullscreen, the X11 choice) in rsxc_window.inc, in the same pull request
+146b86eb820c562a4ddd039900ed0605a54b19d9 n/a macOS: stubs for the route switch's legacy column, in the section built without D3D12 only (the core has its own routes), in the same pull request
+b4c501b2538a81a91e9165c00635757fa21b0c13 ported PS3_LOCAL_MB: the GPU write-back's range (WBG_BASE, WBG_SIZE) and the guest framebuffer read take local memory's base and size from vm.h, in rsxc_writeback.inc too, in the same pull request
+56e43fc621ec58c4a85a2d57f0b89897771608a4 ported the write-back's part of local memory: WBG_SIZE is vm_rsx_local_wb_size(), and a target past it is stored by the CPU with a log line (wbg_past), in rsxc_writeback.inc too (Windows; Linux imports per target), in the same pull request
+b85e0eec65febc84d05e5a27be6951fdb847e39b n/a mouse positions in pixels on a scaled SDL window: the core window (rsxc_window.inc, win_pt) already scaled them, in the same pull request

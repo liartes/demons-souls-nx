@@ -1,0 +1,39 @@
+# demons-souls-nx: your settings. This file is optional; the game writes it again if you delete it.
+#
+# One NAME=value a line, read when the game starts. A line that starts with # is left out: take the # off to use it.
+
+# The game's language: en, fr, de, es, it, ja, zh-tw or ko. Without it, the console's.
+#DES_LANGUAGE=en
+
+# No logos at the start (2: shorter ones).
+#DES_SKIP_INTRO=1
+
+# No opening movie.
+#DES_SKIP_INTRO_MOVIE=1
+
+# The camera's motion blur and the depth of field, as on the PlayStation 3. Both are off by default: they cost GPU time.
+#DES_MOTION_BLUR=1
+#DES_DOF=1
+
+# Swapped buttons: the game's button = the controller's, by their PlayStation names. This one confirms with A and cancels with B.
+#PAD_MAP=cross=circle,circle=cross
+
+# The buttons in the game's prompts: the Switch's (the default, which follow PAD_MAP), xbox, or playstation (the game's own).
+#DES_GLYPHS=playstation
+
+# The pieces of broken objects collide in a simpler way than in the original, so that many of them do not slow the game down.
+# 0: as in the original.
+#DES_DEBRIS_LAYERS=0
+# When very many pieces fly at once (a dozen barrels exploding), the ones past this number fall through the ground and disappear.
+# 0: they all stay.
+#DES_DEBRIS_KEEP=64
+# The same for what breaks far from you, with a quarter of that number: from how many metres. 0: far or near, the same number.
+#DES_DEBRIS_FAR=15
+# When something hits a character many times at once (a dragon's fire), only this many of the same sparks are drawn on it at a time.
+# 0: all of them, as in the original.
+#DES_HIT_FX_KEEP=4
+
+# For a bug report: every line in the log (without it, the warnings only), and the time spent on each image and by each thread.
+#DESNX_LOG=all
+#PERF=1
+#DESNX_CPU_REPORT=1

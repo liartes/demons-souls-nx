@@ -1,0 +1,42 @@
+# Your copy of the game, and everything made from it, stays on your machine. Never commit it.
+/game_data/
+/work/
+*.iso
+*.pup
+*.self
+*.sprx
+*.prx
+*.sdat
+*.unedat
+*.edat
+*.rap
+
+# Local notes
+/DemonSoulsNX Documentation.txt
+
+# Build output
+/build/
+/build-*/
+*.nro
+*.nacp
+*.elf
+*.nso
+*.npdm
+*.dksh
+*.map
+
+# SD card image and console logs: kept as folders, filled locally
+/SD_CARD/*
+!/SD_CARD/README.md
+/SD_LOG/*
+!/SD_LOG/README.md
+
+# Host files
+.DS_Store
+Thumbs.db
+__pycache__/
+.vscode/
+.claude/
+/console/
+/pgo/
+/pgo_*/

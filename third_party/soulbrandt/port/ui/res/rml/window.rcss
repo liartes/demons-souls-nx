@@ -1,0 +1,505 @@
+/* From Dusklight (CC0) by way of FFCCEOT-Recomp. Adapted for Demon's Souls (thinner borders; colours from theme.rcss). */
+body {
+    display: flex;
+    width: 100%;
+    height: 100%;
+    padding: 64dp;
+    font-family: var(--font-family-body);
+    font-weight: normal;
+    font-style: normal;
+    font-size: var(--font-size-base);
+    color: var(--color-text);
+}
+
+window {
+    display: flex;
+    flex-flow: column;
+    position: relative;
+    height: 100%;
+    width: 100%;
+    max-width: 1088dp;
+    max-height: 768dp;
+    margin: auto;
+    border-radius: var(--radius-window);
+    overflow: hidden;
+    border-width: 1dp;
+    border-color: var(--color-border);
+    box-shadow: 0 0 25dp 5dp;
+    background-color: rgba(var(--color-surface-rgb), 90%);
+    filter: opacity(0);
+    transform: scale(0.9);
+    transform-origin: center;
+    transition: filter transform 0.2s cubic-in-out;
+}
+
+window.small {
+    height: auto;
+    width: auto;
+}
+
+window.modal {
+    max-width: 640dp;
+}
+
+@media (max-height: 896dp) {
+    window.modal {
+        max-height: 100%;
+    }
+}
+
+window[open] {
+    filter: opacity(1);
+    transform: scale(1);
+}
+
+@media (max-height: 640dp) {
+    body {
+        padding: var(--space-lg);
+    }
+    window {
+        box-shadow: none;
+    }
+}
+
+@media (max-width: 768dp) {
+    body {
+        padding: var(--space-lg);
+    }
+    window.modal {
+        width: 100%;
+        max-width: 100%;
+    }
+}
+
+window tab-bar {
+    flex: 0 0 var(--toolbar-height);
+    height: var(--toolbar-height);
+    background-color: rgba(var(--color-neutral-rgb), 10%);
+    font-family: var(--font-family-heading);
+    font-weight: bold;
+    font-size: var(--font-size-xl);
+    border-bottom-width: 1dp;
+    border-bottom-color: var(--color-border);
+}
+
+window tab-bar tab {
+    opacity: 0.25;
+}
+
+window content {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+}
+
+window content pane {
+    display: flex;
+    flex-flow: column;
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
+    padding: var(--space-xl);
+    gap: var(--space-sm);
+    overflow: hidden auto;
+    font-size: var(--font-size-2xl);
+}
+
+window content pane:not(:last-of-type) {
+    border-right-width: 1dp;
+    border-right-color: var(--color-border);
+}
+
+window content pane > * {
+    flex: 0 0 auto;
+}
+
+window content pane:last-of-type > div {
+    line-height: 1.625;
+}
+
+scrollbarhorizontal {
+    height: 0;
+}
+
+scrollbarhorizontal sliderarrowdec,
+scrollbarhorizontal sliderarrowinc {
+    width: 0;
+    height: 0;
+}
+
+scrollbarhorizontal slidertrack,
+scrollbarhorizontal sliderbar {
+    width: 0;
+    height: 0;
+}
+
+section-heading {
+    font-family: var(--font-family-heading);
+    font-weight: bold;
+    text-transform: uppercase;
+    font-size: var(--font-size-3xl);
+    opacity: 0.25;
+}
+
+section-heading:not(:first-of-type) {
+    padding-top: var(--space-md);
+}
+
+button.modal-btn {
+    flex: 1 1 0;
+    text-align: center;
+}
+
+/* A tick's state in words (ack.cpp), for a look that draws the tick as a row with its value. */
+tick-value {
+    display: none;
+}
+
+button.ack-tick icon {
+    margin-right: 6dp;
+}
+
+modal-actions icon {
+    margin-right: var(--space-xs);
+}
+
+window progress {
+    margin: 6dp 0 var(--space-2xs) 0;
+}
+
+preset-grid {
+    display: flex;
+    flex-direction: row;
+    gap: 20dp;
+    flex: 0 1 auto;
+    align-items: flex-start;
+    width: 100%;
+}
+
+preset-option {
+    display: flex;
+    flex-flow: column;
+    gap: var(--space-md);
+    flex: 1 1 0;
+}
+
+preset-description {
+    display: block;
+    font-size: var(--font-size-md);
+    text-align: center;
+}
+
+modal-dialog {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    padding: var(--space-xl);
+    gap: 20dp;
+    flex: 0 1 auto;
+    min-height: 0;
+    width: 100%;
+    overflow: hidden;
+    text-align: left;
+}
+
+window.modal.danger {
+    border: 2dp var(--color-danger-border);
+}
+
+modal-header {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    flex: 0 0 auto;
+    gap: var(--space-lg);
+}
+
+modal-header icon {
+    font-size: var(--font-size-4xl);
+    color: var(--color-border);
+}
+
+modal-title {
+    display: block;
+    font-family: var(--font-family-heading);
+    font-weight: bold;
+    text-transform: uppercase;
+    font-size: var(--font-size-xl);
+    color: var(--color-border);
+    flex: 1 1 auto;
+}
+
+window.modal.danger modal-title,
+window.modal.danger modal-header icon {
+    color: var(--color-danger-heading);
+}
+
+modal-body {
+    display: block;
+    width: 100%;
+    flex: 0 0 auto;
+    min-width: 0;
+    font-size: var(--font-size-2xl);
+    color: var(--color-white);
+    font-weight: normal;
+}
+
+/* A body taller than the window (the crash dialog's Details: every guest thread) scrolls, so the buttons stay in
+   view. Other modals keep a body that never shrinks. */
+window.modal.long-body modal-body {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow: hidden auto;
+}
+
+modal-body modal-tip {
+    font-size: var(--font-size-sm);
+    color: var(--color-border);
+}
+
+/* The one line of a question that must stand out (coop_window.cpp's notice: invite codes hold an IP address). */
+modal-body modal-warning {
+    font-weight: bold;
+}
+
+/* The small Copy button beside each invite code (coop_window.cpp): "Copied" for a moment after a press. */
+modal-body code-copy {
+    display: inline-block;
+    margin-left: var(--space-sm);
+    padding: 0 var(--space-sm);
+    border-radius: var(--radius-control);
+    box-shadow: rgba(var(--color-border-rgb), 40%) 0 0 0 1dp;
+    background-color: var(--button-background);
+    font-size: var(--font-size-sm);
+    font-weight: normal;
+    line-height: 22dp;
+    vertical-align: middle;
+    color: var(--color-text);
+    cursor: pointer;
+}
+
+modal-body code-copy:hover {
+    background-color: var(--button-background-hover);
+}
+
+modal-body code-copy.done {
+    color: var(--color-success);
+}
+
+/* The line a warning leads with, the first thing read (coop_window.cpp's mods warning): on its own, larger, in the
+   warning colour. */
+modal-body modal-alert {
+    display: block;
+    margin-bottom: var(--space-md);
+    font-size: var(--font-size-4xl);
+    font-weight: bold;
+    color: var(--color-warning);
+}
+
+modal-content {
+    display: none;
+    width: 100%;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+}
+
+modal-content.active {
+    display: flex;
+    flex-direction: column;
+}
+
+modal-content pane {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-height: 0;
+    width: 100%;
+    gap: var(--space-sm);
+    overflow: hidden auto;
+}
+
+modal-content pane > * {
+    flex: 0 0 auto;
+}
+
+verification-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 10dp;
+    width: 100%;
+}
+
+verification-progress file-path {
+    font-size: var(--font-size-lg);
+    color: var(--color-white);
+}
+
+verification-progress progress {
+    height: 8dp;
+    margin: var(--space-2xs) 0 0 0;
+}
+
+modal-actions {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    gap: var(--space-md);
+    width: 100%;
+    flex: 0 0 auto;
+    padding-top: var(--space-xs);
+}
+
+modal-actions.vertical {
+    flex-direction: column;
+    align-items: stretch;
+}
+
+modal-actions.vertical button.modal-btn {
+    flex: 0 0 auto;
+    width: 100%;
+}
+
+@media (max-height: 640dp) {
+    modal-dialog {
+        padding: var(--space-lg);
+        gap: var(--space-md);
+    }
+
+    modal-body {
+        font-size: var(--font-size-lg);
+    }
+
+    modal-body modal-alert {
+        font-size: var(--font-size-2xl);
+    }
+}
+
+@media (max-width: 640dp) {
+    modal-actions {
+        flex-direction: column;
+    }
+
+    modal-actions button.modal-btn {
+        flex: 0 0 auto;
+        width: 100%;
+    }
+}
+
+/* The on-screen keyboard (osk_window.cpp). */
+window.modal.osk {
+    max-width: 760dp;
+    background-color: rgba(var(--color-surface-rgb), 100%); /* over whatever is up when the game asks */
+}
+
+osk-field {
+    display: flex;
+    flex-direction: row;
+    align-items: baseline;
+    gap: var(--space-md);
+    width: 100%;
+    padding: var(--space-sm) var(--space-md);
+    border: 1dp var(--color-border);
+    background-color: rgba(0, 0, 0, 40%);
+}
+
+osk-text {
+    flex: 1 1 0;
+    font-family: var(--font-family-body);
+    font-weight: normal;
+    font-size: var(--font-size-4xl);
+    white-space: pre; /* the spaces typed */
+}
+
+osk-caret {
+    display: inline-block;
+    width: 2dp;
+    height: 1em;
+    margin: 0 1dp;
+    vertical-align: middle;
+    background-color: var(--color-text);
+}
+
+osk-count {
+    flex: 0 0 auto;
+    font-family: var(--font-family-body);
+    font-weight: normal;
+    font-size: var(--font-size-md);
+    opacity: 0.7;
+}
+
+osk-keys {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-xs);
+    width: 100%;
+}
+
+osk-row {
+    display: flex;
+    flex-direction: row;
+    gap: var(--space-xs);
+    width: 100%;
+}
+
+button.osk-key {
+    flex: 1 1 0;
+    padding: var(--space-sm) 0;
+    font-family: var(--font-family-body);
+    font-weight: normal;
+    font-size: var(--font-size-2xl);
+}
+
+button.osk-key.osk-wide {
+    flex: 2 1 0;
+    font-size: var(--font-size-lg);
+}
+
+button.osk-key.osk-space {
+    flex: 4 1 0;
+    font-size: var(--font-size-lg);
+}
+
+osk-hint {
+    display: block;
+    font-family: var(--font-family-body);
+    font-weight: normal;
+    font-size: var(--font-size-md);
+    opacity: 0.7;
+}
+
+osk-hints {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: var(--space-sm) var(--space-lg);
+    font-family: var(--font-family-body);
+    font-weight: normal;
+    font-size: var(--font-size-md);
+}
+
+osk-hint-item {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: var(--space-xs);
+}
+
+osk-hint-item icon {
+    width: 1.4em;
+    height: 1.4em;
+    font-size: 1.4em;
+}
+
+osk-pill {
+    padding: 0 var(--space-xs);
+    border: 1dp var(--color-border);
+    border-radius: 4dp;
+    font-size: var(--font-size-sm);
+    opacity: 0.8;
+}

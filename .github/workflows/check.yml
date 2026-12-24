@@ -1,0 +1,18 @@
+name: Check
+
+# The port is built from your own copy of the game, so it cannot be built here: this only checks that the repository holds no game data,
+# keys or personal information.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/check_repo.py

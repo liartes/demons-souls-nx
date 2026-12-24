@@ -1,0 +1,96 @@
+// Adapted from Dusklight (CC0), src/dusk/ui/document.hpp, by way of FFCCEOT-Recomp. Adapted for Demon's Souls.
+#pragma once
+
+#include "component.hpp"
+#include "ui.hpp"
+
+namespace ui {
+
+class Document {
+public:
+    explicit Document(
+        const Rml::String& source, bool passive = false, DocumentScope scope = DocumentScope::None);
+    virtual ~Document();
+
+    Document(const Document&) = delete;
+    Document& operator=(const Document&) = delete;
+
+    virtual void show();
+    virtual void hide(bool close);
+    virtual void update();
+    virtual bool focus();
+    bool has_focus() const;
+    virtual bool visible() const;
+    virtual bool active() const;
+    virtual bool permanent() const { return false; }
+    virtual bool obscures_game() const { return false; }
+    // The window width this document is laid out for, in dp; 0 for any. While it is open, the UI's scale is never more
+    // than the window holds of it (host::set_room): the menus (MenuShell, its sheet's --menu-room).
+    virtual float room() const { return 0.f; }
+    // The same for the window height (host::set_room_height): the start screen (Prelaunch, its sheet's --start-room).
+    virtual float room_height() const { return 0.f; }
+    virtual void cover() {
+        mWasVisible = visible();
+        hide(false);
+    }
+    virtual void uncover() {
+        if (mWasVisible) {
+            show();
+        } else {
+            focus();
+        }
+    }
+
+    DocumentScope scope() const { return mScope; }
+    void listen(Rml::Element* element, Rml::EventId event, ScopedEventListener::Callback callback,
+        bool capture = false);
+    void listen(Rml::Element* element, const Rml::String& event,
+        ScopedEventListener::Callback callback, bool capture = false);
+    void listen(Rml::EventId event, ScopedEventListener::Callback callback, bool capture = false) {
+        listen(mDocument, event, std::move(callback), capture);
+    }
+    void listen(
+        const Rml::String& event, ScopedEventListener::Callback callback, bool capture = false) {
+        listen(mDocument, event, std::move(callback), capture);
+    }
+    void toggle() {
+        if (visible()) {
+            hide(false);
+        } else {
+            show();
+        }
+    }
+    void push(std::unique_ptr<Document> document) {
+        push_document(std::move(document));
+        cover();
+    }
+    void pop() {
+        hide(true);
+        uncover_top_document();
+    }
+    void force_hide(bool close) {
+        hide(close);
+        Document::hide(close);
+    }
+
+    bool pending_close() const { return mPendingClose; }
+    bool closed() const { return mClosed; }
+    bool owns_element(const Rml::Element* element) const {
+        return element != nullptr && element->GetOwnerDocument() == mDocument;
+    }
+
+    bool handle_nav_event(Rml::Event& event);
+
+protected:
+    virtual bool handle_nav_command(Rml::Event& event, NavCommand cmd);
+
+    Rml::ElementDocument* mDocument;
+    std::vector<std::unique_ptr<ScopedEventListener>> mListeners;
+    DocumentScope mScope = DocumentScope::None;
+    bool mPendingClose = false;
+    bool mClosed = false;
+    bool mPassive = false;
+    bool mWasVisible = false;
+};
+
+}  // namespace ui

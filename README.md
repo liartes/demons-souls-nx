@@ -184,6 +184,31 @@ assets/       the icon, the settings file and the shader list
 docs/         technical notes
 ```
 
+## I want to port a PS3 game to Switch, can this project help?
+
+Yes, as a base to take parts from and as a method. It is not a tool that takes any game: the build accepts the European Demon's Souls only
+(`tools/lift_game.py` checks the program's SHA-256), and nobody has tried these parts with another game yet.
+
+| What | Where | For another game |
+|---|---|---|
+| The recompiler and the PlayStation 3 runtime | `third_party/ps3recomp` | Made for any game. Start with its [porting guide](third_party/ps3recomp/docs/GAME_PORTING_GUIDE.md) and its project template. This copy has the changes for the Switch |
+| The Switch layer: the game's 4 GB of memory, files, threads, pacing, logs, crash reports, profiler | `src/platform`, `src/hos` | Mostly reusable. The `nx_des_*` files, the start's checks and the file list are for this game |
+| The deko3D renderer, with shaders compiled on the console | `src/gpu`, `third_party/uam` ([docs/deko3d.md](docs/deko3d.md)) | Mostly reusable: it is a backend of ps3recomp's GPU layer. The shader list has to be made again |
+| The passes that make the translated code lighter | `tools/ppu_flow.py`, `ppu_locals.py`, `spu_dead.py`, `spu_const.py` | They read ps3recomp's output, not this game's logic. Check their assumptions on your game: each one starts by saying what they are |
+| The functions written by hand | `src/game`, `third_party/ps3recomp/runtime/spu/*_hook.c` | For this game only. What you can keep is the way each one is compared with the original (`DESNX_NATIVE_CHECK=1`) |
+
+What to know before you start:
+
+- **[PROJECT-LOG.md](PROJECT-LOG.md) says how this port was made**, what each optimisation gave in CPU, GPU and RAM, and what did not work. Its
+  [critical path](PROJECT-LOG.md#the-critical-path-of-a-port) gives the order in which we would do it again.
+- **Expect the CPU to be the wall.** The PlayStation 3 spreads its work over two PowerPC threads and six SPUs. The Switch has three cores for it, and a
+  part of a fourth, at 1020 MHz. The first versions of this port needed twice what those offer for 30 frames a second.
+- **A PC port of your game is a big head start.** This one stands on [Soulbrandt](https://github.com/JonathanDC64/Soulbrandt), which had already found
+  the game's functions and corrected what recompilation breaks.
+- Some of our measurement scripts are not in the repository, the one that finds the critical path in a trace among them.
+- You need your own copy of the game. Never publish its files, nor the code translated from it.
+- The port's own code is under the MIT license. The parts in `third_party` keep theirs: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Credits
 
 - [DemonSoulsNX](https://github.com/hazevauks/DemonSoulsNX) by hazevauks: the port demons-souls-nx is based on, with the first deko3D

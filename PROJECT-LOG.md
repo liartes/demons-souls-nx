@@ -20,6 +20,7 @@ gave back in CPU, GPU and RAM.
 - [Stutters](#stutters)
 - [RAM](#ram)
 - [What did not work](#what-did-not-work)
+- [The critical path of a port](#the-critical-path-of-a-port)
 - [Limits, and where the figures come from](#limits-and-where-the-figures-come-from)
 
 ## Eleven versions, one view
@@ -271,6 +272,40 @@ show 4.4 to 5.0 W. The screen's brightness was not controlled.
 - **Fibers instead of threads.** Ruled out after a simple benchmark: all the waits together cost 1.1% of a core.
 - **Memory prefetch** in the checksums and the indices. It is useful on the lists of characters, though.
 - **Drawing the shadows every other frame.** No gain, and a black flicker on the character.
+
+## The critical path of a port
+
+This is not the order in which the work was done. It is the order we would follow if we started again, with one rule: **each step must make the
+next one measurable, or save doing it twice.** It is a judgement made afterwards, and nobody has tested it on another port.
+
+| | Step | Why here | Go on when |
+|--:|---|---|---|
+| 1 | **Choose the base** that already goes furthest on the console | Everything else is grafted onto it | The whole game compiles |
+| 2 | **Run right, even if slowly**: freezes, crash reports, a mandatory pass in the emulator | A game that freezes cannot be optimised | A level can be played without a freeze |
+| 3 | **Make the measurement reliable**: real frames, no frame cap, three images in the swapchain, a busy scene, a fixed camera | A plateau set by the screen hides the gains | Two identical runs give the same figure |
+| 4 | **Find the wall**: tests at another RAM clock and at another resolution, a trace, a first PGO trial | It says what to rewrite, and what to leave to the compiler | The chain of threads that sets the frame time is known |
+| 5 | **Mechanical gains over all of the code**: registers in local variables, direct memory access, whole-program analysis | They change the profile, and so the list of rewrites | The profile stops moving |
+| 6 | **Do less**: hidden objects, copies, animations, silent voices | No point in speeding up what can be removed | The profile shows no more repeated work |
+| 7 | **Rewrite in native code** what is still concentrated | It costs the most and carries the most risk | The work that remains is spread out |
+| 8 | **Pacing and priorities** | No effect while the cores are full | A stable 30 frames per second |
+| 9 | **Stutters and long sessions** | An average does not show them | An hour of play without an incident |
+| 10 | **Final PGO** | Any change to the code makes the profile out of date | The code is frozen |
+| 11 | **The "new player" test**, with an empty SD card, then the release | It is the only run that starts from what players will have | |
+
+**Beside the path, in parallel:** the shaders, the sound and the first start. The shaders are still urgent: above 33 ms of GPU time per frame,
+CPU gains no longer show.
+
+**What we did too late**
+
+- **The swapchain.** The plateau was noticed on 5 December, but the third image only came on the 22nd. In between, the frame rates were
+  misleading.
+- **The whole-program analysis.** Done on 22 December, after a large part of the native rewrites.
+- **The RAM test at 2400 MHz.** Done on 23 December, although it showed that the CPU mostly waits for memory.
+- **PGO.** Done five times. Twice would have been enough: once to diagnose, once at the end.
+- **The mandatory pass in the emulator.** Imposed on 23 December, after a black screen on a console.
+- **Long play sessions.** In two days, Liartes's sessions revealed faults that the fixed scenes did not show. They belong from step 6 on.
+
+If only one step were to be remembered, it would be the third.
 
 ## Limits, and where the figures come from
 

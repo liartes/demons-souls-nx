@@ -1219,11 +1219,34 @@ extern "C" int des_player_xyz(float* x, float* y, float* z)
  * near strength (+0x14), dispersion. The strengths are the rows' 0..100
  * bytes as floats, scaled by 0.01 on their way to the DoF pass (0x003E7290).
  * The lifter calls this after the first instruction past the blend
- * (0x002184DC, --insn-hooks); with both strengths 0 the pass blurs nothing.
- * Live. */
+ * (0x002184DC, --insn-hooks); with both strengths 0 the pass blurs nothing
+ * by distance.
+ * Live.
+ *
+ * The same pass also blurs the edges of the screen, in the bow's aim view and
+ * the Brass Telescope's: on when the byte at r31 + 0x1C4 is set, from the
+ * floats after it (radius where it begins, where it ends, strength), under the
+ * conditions the game tests right after this hook. DES_DOF does not turn it
+ * off. A renderer that leaves the blur's draws out must draw them then:
+ * des_screen_blur_on. */
+extern "C" unsigned nx_port_flips(void) __attribute__((weak));
+static std::atomic<unsigned> s_screen_blur_flip{0};   /* the flip it was last on at, + 1; 0: never */
+
+/* 1 while the screen's edges are blurred, and for a few flips after: the renderer draws an image later than the game
+ * makes it. */
+extern "C" int des_screen_blur_on(void)
+{
+    const unsigned last = s_screen_blur_flip.load(std::memory_order_relaxed);
+    return last && nx_port_flips && nx_port_flips() + 1 - last < 8;
+}
+
 extern "C" void des_dof(ppu_context* ctx, uint32_t addr)
 {
     (void)addr;
+    const uint32_t img = (uint32_t)ctx->gpr[31];
+    if (nx_port_flips && vm_read8(img + 0x1C4) && vm_readf(img + 0x1D0) > 0.0f &&
+        vm_readf(img + 0x1CC) > vm_readf(img + 0x1C8))
+        s_screen_blur_flip.store(nx_port_flips() + 1, std::memory_order_relaxed);
     static int on = 1;
     PS3_KNOB(on, ps3_env_int("DES_DOF", 1) != 0);
     if (on) return;

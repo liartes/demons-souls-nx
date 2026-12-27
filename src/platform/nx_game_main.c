@@ -570,6 +570,9 @@ int __wrap_main(int argc, char **argv)
      * at 0. Their draws are left out too (2026-12-11, rsxc_record.inc's RSX_SKIP_FP, by the guest programs' hashes,
      * traced by RSX_POST_LOG): the scene's 640x360 copy (3bd353f0, which the bloom also runs at 320x180 and 160x90)
      * and its two blurs. The composite stays: at 0 it gives the sharp scene, which the bloom then reads.
+     * The bow's aim view and the Brass Telescope blur the screen's edges through the same passes, whatever DES_DOF says:
+     * the "?" keeps the draws while they do (des_options.cpp's des_screen_blur_on). Without them the composite showed
+     * whatever was in the blur's texture's memory.
      * Off by default since 2026-12-11 (the user's choice): 1.37 ms of GPU an image on the Erista. DES_DOF=1 brings it
      * back.
      * DES_BLOOM=0 (a study, 2026-12-11): no bloom. Its passes after the 320x180 copy (which the exposure's 64x64
@@ -580,7 +583,7 @@ int __wrap_main(int argc, char **argv)
     if (!getenv("RSX_SKIP_FP")) {
         char skip[256] = "";
         if (atoi(getenv("DES_DOF")) == 0)
-            strcat(skip, "3bd353f0@640x360,6b606c1c,7744d7ec,");
+            strcat(skip, "3bd353f0@640x360?,6b606c1c?,7744d7ec?,");
         const char *b = getenv("DES_BLOOM");
         if (b && atoi(b) == 0)
             strcat(skip, "b1f7bf3d,5ed88748,3bd353f0@160x90,cfc47e57!,");

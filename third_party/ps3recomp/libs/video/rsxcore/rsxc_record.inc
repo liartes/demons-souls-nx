@@ -37,14 +37,16 @@ static int shadow_skip(void)
  *   RSX_POST_LOG=<s>: the draws of the two flips (an image and its skip frame) after <s> seconds of the backend, run by run (a run =
  *     the draws in a row with the same target and fragment program): target, size, depth, the fragment program's
  *     guest hash (fp_hash_at) and the textures read (unit: offset, size). For tracing which pass reads what.
- *   RSX_SKIP_FP=<hash>[@<w>x<h>][!][,...] (hex hash): draws with one of these fragment programs left out (with @: only
+ *   RSX_SKIP_FP=<hash>[@<w>x<h>][!][?][,...] (hex hash): draws with one of these fragment programs left out (with @: only
  *     into a target of that size; 0 = none). With !, the draw's colour target is cleared to black in its place: for a
  *     pass whose result a later pass still reads (the bloom's last blur, which the tone map adds), so that it reads
- *     nothing rather than a stale image.
+ *     nothing rather than a stale image. With ?, the draw is kept while the title says that the screen's edges are
+ *     blurred (des_screen_blur_on): for the depth of field's blur, which the aim view uses too.
  *   RSX_SKIP_ALT=<s>: RSX_SKIP_FP's cuts on for <s> seconds, off for <s>, by turns, from the backend's start (each turn
  *     logged, "[post] cuts on/off"): an A/B at the same place in one run, where a walk to a place is not the same twice. */
 static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil);
 extern unsigned nx_port_flips(void) __attribute__((weak));   /* the port's flips (a skip frame's too) */
+extern int des_screen_blur_on(void) __attribute__((weak));
 static u32 post_flips(void) { return nx_port_flips ? nx_port_flips() : 0; }
 static u32 post_fp_hash(const rsx_state* st)
 {
@@ -59,7 +61,7 @@ static int post_skip(void)
 {
     static int log_s = -2, nskip = -1, alt_s = 0, alt_on = -1;
     static u32 skip[16], skip_wh[16];
-    static u8 skip_clear[16];
+    static u8 skip_clear[16], skip_unless[16];
     static u32 log_at = 0xFFFFFFFFu, last_t = 0, last_fp = 0, run = 0;
     static u64 t0;
     const rsx_state* st = s_d3d.current_rsx_state;
@@ -81,6 +83,8 @@ static int post_skip(void)
             }
             skip_wh[nskip] = wh;
             skip_clear[nskip] = *end == '!';
+            if (*end == '!') end++;
+            skip_unless[nskip] = *end == '?';
             if (v) skip[nskip++] = (u32)v;   /* (0 = none: RSX_SKIP_FP=0 turns off a default) */
             while (*end && *end != ',') end++;
             e = *end == ',' ? end + 1 : end;
@@ -131,6 +135,7 @@ static int post_skip(void)
     }
     for (int i = 0; i < nskip; i++)
         if (fp == skip[i] && (!skip_wh[i] || skip_wh[i] == (st->surface_clip_w << 16 | st->surface_clip_h))) {
+            if (skip_unless[i] && des_screen_blur_on && des_screen_blur_on()) return 0;
             if (skip_clear[i]) d3d12_clear(NULL, 0xF0u, 0u, 1.0f, 0);   /* RGBA, black */
             return 1;
         }

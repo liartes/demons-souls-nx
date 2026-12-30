@@ -21,6 +21,7 @@
 #include "sail_movie.h"
 #include "../../runtime/memory/vm.h"   /* vm_commit */
 #include "ps3emu/ps3_knob.h"            /* ps3_env_int */
+extern void vm_card_mark_range_ext(uint32_t ea, uint32_t n);   /* vm_cards.h */
 /* runtime/syscalls/sys_fs.c: the guest -> host path mapping cellFs uses too. */
 void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size);
 #ifdef _WIN32
@@ -1235,6 +1236,7 @@ s32 cellSailGraphicsAdapterGetFrame(u32 pSelf, u32 pInfo)
             sail_movie_put();
             if (!m || s_sail_players[slot].session != session) return (s32)CELL_SAIL_ERROR_EMPTY;
             if (got) {
+                vm_card_mark_range_ext(buf, pitch * (u32)mi.height);   /* store cards: the picture is a texture */
                 a->next = (a->next + 1) % a->nframe;
                 handed++;
                 a->last_buf = buf;

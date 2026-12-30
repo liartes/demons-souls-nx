@@ -41,6 +41,9 @@ static u32 s_lost;
 static Mutex s_ring_lock, s_file_lock;
 static int s_raw = -1;                  /* the log file's descriptor */
 static Thread s_writer;
+static Mutex s_stop_lock;
+static CondVar s_stop_wake;
+static bool s_stop;
 
 static void ring_put(const char *data, u32 n)       /* (with s_ring_lock held) */
 {
@@ -138,7 +141,13 @@ static void writer(void *arg)
     (void)arg;
     u64 synced = 0;
     for (u32 n = 1;; n++) {
-        svcSleepThread(250000000ll);
+        mutexLock(&s_stop_lock);
+        if (!s_stop)
+            condvarWaitTimeout(&s_stop_wake, &s_stop_lock, 250000000ull);
+        const bool stop = s_stop;
+        mutexUnlock(&s_stop_lock);
+        if (stop)
+            return;
         mutexLock(&s_file_lock);
         drain();
         if (n % 40 == 0 && s_out != synced) {
@@ -167,6 +176,22 @@ void nx_log_drain(void)
     }
 }
 
+/* The program's code goes away at its end (nx_image_exit, or hbloader's unmap): the writer, asleep in it, woke up in nothing and
+ * the console reported a crash each time the game was left from a message of its start (issue 7's two reports). So it is
+ * stopped and waited for. The first atexit of the program, so the last one run: what the others print is still written. */
+static void stop_writer(void)
+{
+    mutexLock(&s_stop_lock);
+    s_stop = true;
+    condvarWakeAll(&s_stop_wake);
+    mutexUnlock(&s_stop_lock);
+    threadWaitForExit(&s_writer);
+    threadClose(&s_writer);
+    if (log_file)
+        fflush(log_file);
+    nx_log_drain();
+}
+
 void nx_log_init(const char *version)
 {
     mkdir(NX_APP_DIR, 0777);
@@ -178,8 +203,10 @@ void nx_log_init(const char *version)
 
     s_raw = open(NX_LOG_DIR "/" NX_LOG_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (s_raw >= 0 && R_SUCCEEDED(threadCreate(&s_writer, writer, NULL, NULL, 0x4000, 58, -2)) &&
-        R_SUCCEEDED(threadStart(&s_writer)))
+        R_SUCCEEDED(threadStart(&s_writer))) {
         log_file = funopen(NULL, NULL, ring_write, NULL, NULL);
+        atexit(stop_writer);
+    }
     if (log_file)
         setvbuf(log_file, NULL, _IOLBF, 4096);
 

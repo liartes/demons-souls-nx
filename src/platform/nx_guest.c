@@ -85,16 +85,35 @@ static bool is_mapped(uint64_t piece)
     return g.mapped[piece / 8] & (1u << (piece % 8));
 }
 
+/* Where the kernel may put a thread's local page: in a 39-bit address space, anywhere in a region of 64 GB that no
+ * svcGetInfo names (Mesosphere's kernel map region: kern_k_page_table_base.cpp, kern_k_address_space_info.cpp). It is
+ * laid at random and may be over the window: the page of a thread made later then takes a place the game's memory has
+ * not come to yet, and mapping that piece is refused. This thread's own page is in the region, so the region is within
+ * 64 GB of it on either side. In a 36-bit space it is the 2 GB at the bottom, where no window is.
+ * DESNX_WINDOW_TLS=0: not looked at, as before 2026-12-29. */
+#define TLS_REGION 0x1000000000ull
+
+static bool near_local_pages(uint64_t at)
+{
+    const char *e = getenv("DESNX_WINDOW_TLS");
+    if (g.address_bits != 39 || (e && *e && !atoi(e)))
+        return false;
+    const uint64_t page = (uint64_t)armGetTls(), low = page > TLS_REGION ? page - TLS_REGION : 0;
+    return overlaps(at, NX_GUEST_SIZE, low, page + TLS_REGION - low);
+}
+
 /* A 4 GB window on a 4 GB boundary, all unmapped, in the code region (where the kernel lets
- * svcMapProcessCodeMemory map) and outside the heap, alias and stack regions. */
-static uint64_t find_window(void)
+ * svcMapProcessCodeMemory map) and outside the heap, alias and stack regions; with `apart`, away from the threads'
+ * local pages too. */
+static uint64_t find_window(bool apart)
 {
     const uint64_t code = info(InfoType_AslrRegionAddress), code_end = code + info(InfoType_AslrRegionSize);
 
     for (uint64_t at = (code + GUEST_ALIGN - 1) & ~(GUEST_ALIGN - 1); at + NX_GUEST_SIZE <= code_end; at += GUEST_ALIGN) {
         if (overlaps(at, NX_GUEST_SIZE, info(InfoType_HeapRegionAddress), info(InfoType_HeapRegionSize)) ||
             overlaps(at, NX_GUEST_SIZE, info(InfoType_AliasRegionAddress), info(InfoType_AliasRegionSize)) ||
-            overlaps(at, NX_GUEST_SIZE, info(InfoType_StackRegionAddress), info(InfoType_StackRegionSize)))
+            overlaps(at, NX_GUEST_SIZE, info(InfoType_StackRegionAddress), info(InfoType_StackRegionSize)) ||
+            (apart && near_local_pages(at)))
             continue;
         MemoryInfo mi;
         u32 page;
@@ -193,7 +212,9 @@ uint8_t *nx_guest_open(uint8_t *page_bitmap)
     }
 
     virtmemLock();
-    const uint64_t window = find_window();
+    uint64_t window = find_window(true);
+    if (!window)
+        window = find_window(false);
     g.reservation = window ? virtmemAddReservation((void *)window, NX_GUEST_SIZE) : NULL;
     virtmemUnlock();
     if (!g.reservation) {
@@ -205,7 +226,8 @@ uint8_t *nx_guest_open(uint8_t *page_bitmap)
     g.page_bitmap = page_bitmap;
     g.open_failed = NULL;
     g.window = (uint8_t *)window;
-    nx_log("guest memory: window at %#llx\n", (unsigned long long)window);
+    nx_log("guest memory: window at %#llx, this thread's local page at %#llx%s\n", (unsigned long long)window,
+           (unsigned long long)armGetTls(), near_local_pages(window) ? ": near, no other place" : "");
     const char *premap = getenv("DESNX_PREMAP");
     if (!premap && emulator)        /* found run by run (tools/ryu_premap.sh) */
         premap = "0:256,10f00000:2,20000000:16,d0000000:16,40000000,21000000,50000000";

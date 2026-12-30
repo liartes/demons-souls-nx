@@ -20,7 +20,8 @@ and `tools/check_repo.py` refuses them in a commit.
 
 - `EBOOT.elf`, the program of the European disc (BLES00932, version 1.00) decrypted with your own RPCS3, as in the
   [README](../README.md#how-to-install). The tools check its SHA-256 and take no other.
-- An internet connection the first time: CMake fetches glslang, SPIRV-Tools, SPIRV-Headers and SPIRV-Cross.
+- An internet connection the first time: CMake fetches glslang, SPIRV-Tools, SPIRV-Headers, SPIRV-Cross and FFmpeg's source.
+- `make`, `xz` and `sha256sum`, for FFmpeg.
 
 ## The steps
 
@@ -36,6 +37,11 @@ python3 tools/lift_game.py /path/to/EBOOT.elf
 2. `build.sh` compiles all of it with the runtime, the renderer and the shader compilers, into `build/demonsouls_game.nro`.
    The first build is long, as the game's code is large; then only what changes is compiled again. A large file takes over
    1 GB of memory: use fewer jobs (`JOBS=4 ./build.sh`) if your computer has less than 16 GB.
+
+The game's movies need FFmpeg's MPEG-2 decoder: CMake fetches FFmpeg 8.1.4's source, checks its SHA-256, and builds that decoder alone
+(`third_party/ffmpeg/build.sh`, under a minute), under the LGPL. devkitPro's `switch-ffmpeg` package is under the GPL and is not used.
+`-DDESNX_FFMPEG_ARCHIVE=<ffmpeg-8.1.4.tar.xz>` takes a copy you have; `-DDESNX_MOVIES=OFF` builds without it, and each movie then ends as
+soon as it starts.
 
 Copy `build/demonsouls_game.nro` to `sdmc:/switch/demons-souls/demons-souls.nro`.
 

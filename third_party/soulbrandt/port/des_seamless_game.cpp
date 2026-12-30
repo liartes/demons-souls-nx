@@ -69,11 +69,13 @@
 #include "des_seamless_notice.h"   // the co-op notices (NAME)
 
 #include "ps3emu/ppu_lift.h"
+#include "ps3emu/vm_rt_direct.h"   // vm_base: a script read in place
 #include "ps3emu/psnr_host.h"
 #include "des_region.h"      // DES_AT: the running disc's addresses
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -86,6 +88,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -3888,6 +3891,26 @@ void item_taken(uint32_t fb, uint32_t flag)
         std::fprintf(stderr, "[coop] an item taken: flag %u kept for this player's world\n", flag);
 }
 
+// A typo of the game's own, put right in memory as a script is read (the files stay as they are). Six area scripts give
+// OnRegistFunc "ocne" for "once": event 8035, "You've obtained the Soul of an Archdemon" (m03_03, m04_02, m05_02, m06_02),
+// 4510 (m02_03) and 36 (the Nexus). No script defines "ocne", so it is nil, and the game reads a nil there as whatever was
+// on its stack: zero is "everytime". The message then came back as soon as it was closed, each time with one more watch on
+// the Archstone, and the game slowed down until it was started again (GitHub issue 10). Same length, so it is done in
+// place. DES_SCRIPT_FIX=0 leaves the scripts as they are.
+static void fix_ocne(uint32_t buf, uint32_t size)
+{
+    static const bool on = [] { const char* e = std::getenv("DES_SCRIPT_FIX"); return !e || !*e || std::atoi(e) != 0; }();
+    if (!on || !guest_ok(buf) || size < 64 || size > (4u << 20)) return;
+    const std::string_view t(reinterpret_cast<const char*>(vm_base + buf), size);
+    const auto word = [&](size_t i) { return i < t.size() && (std::isalnum((unsigned char)t[i]) || t[i] == '_'); };
+    for (size_t i = t.find("ocne"); i != std::string_view::npos; i = t.find("ocne", i + 4)) {
+        if ((i && word(i - 1)) || word(i + 4)) continue;
+        vm_write8(buf + (uint32_t)i + 1, 'n');
+        vm_write8(buf + (uint32_t)i + 2, 'c');
+        std::fprintf(stderr, "[des] a script's \"ocne\" is read as \"once\" (byte %u of %u)\n", (unsigned)i, size);
+    }
+}
+
 // A script about to be read by one of the two Lua readers: the edited copy in its place, if it has edits
 // (des_seamless_scripts.cpp; co-op's only while co-op runs).
 static void script_read(ppu_context* ctx, uint32_t addr)
@@ -3898,6 +3921,7 @@ static void script_read(ppu_context* ctx, uint32_t addr)
     if (!guest_ok(ud)) return;
     const bool game_reader = addr == 0x00A6B2F8u;
     if (game_reader && vm_read32(ud + 8) != 0) return;
+    fix_ocne(vm_read32(ud), vm_read32(ud + 4));
     uint32_t to = 0, size = 0;
     if (!des_seamless_script(ctx, vm_read32(ud), vm_read32(ud + 4), &to, &size)) return;
     vm_write32(ud, to);

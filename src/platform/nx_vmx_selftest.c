@@ -32,6 +32,7 @@ void nx_vmx_selftest(void)
         /* vperm */
         for (int i = 0; i < 16; i++) { const uint8_t s = c[i] & 0x1F; e[i] = s < 16 ? a[s] : b[s - 16]; }
         ppu_vperm_n(r, a, b, c); n++; if (memcmp(r, e, 16)) { bad++; by[0]++; }
+        ppu_vperm_n(e, a, a, c); ppu_vperm1_n(r, a, c); n++; if (memcmp(r, e, 16)) { bad++; by[0]++; }
         /* lvlx, lvrx */
         const uint32_t sh = (uint32_t)k & 15;
         for (int i = 0; i < 16; i++) e[i] = sh + i < 16 ? m[sh + i] : 0;

@@ -49,6 +49,7 @@
 
 #if defined(SAIL_MOVIE_MF) || defined(SAIL_MOVIE_FFMPEG)
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -57,9 +58,18 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#ifdef __SWITCH__
+extern "C" void nx_place(const char* name);   /* src/platform/nx_place.c: this thread's cores ("movie") */
+#endif
 
 #ifdef SAIL_MOVIE_MF
 #ifndef WIN32_LEAN_AND_MEAN
@@ -89,6 +99,9 @@ const int    kAudioSeconds = 4;     /* LPCM ring */
 /* A converted picture: its number (in decode order) and when it is due, in frames of the movie's rate from the start
  * (a PAMF's: its number; a file's: its timestamp's) */
 struct Frame { std::vector<uint8_t> px; int no; double pos; };
+
+typedef std::chrono::steady_clock Clock;
+inline double ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
 
 inline uint8_t clamp8(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
 
@@ -157,6 +170,92 @@ struct FileReader {
 
 } // namespace
 
+/* The file, read ahead by a thread of its own. An SD card at times takes 0.3 to 0.4 s for each read, for some seconds on
+ * end, and the frames decoded ahead last 0.2 s. SAIL_MOVIE_AHEAD_MB: how much is held, 0 for none (each pack is then
+ * read as it is needed). 16 on the Switch: 3.7 s of the game's opening movie, 4.4 MB a second, the most of the six. */
+struct ReadAhead {
+    static constexpr size_t kBlock = 1u << 20;   /* a read: big, as a slow one is slow whatever its size */
+    std::unique_ptr<uint8_t[]> buf;
+    size_t      size = 0, rd = 0, cnt = 0;
+    long long   left = 0;                     /* of the file, not read yet */
+    bool        end = false, stop = false;
+    size_t      low = 0;                      /* the least held, and the slowest read, since the log's last line */
+    Clock::duration slowest{};
+    std::thread th;
+    std::mutex  mu;
+    std::condition_variable cv;
+
+    static size_t wanted()
+    {
+        const char* e = getenv("SAIL_MOVIE_AHEAD_MB");
+#ifdef __SWITCH__
+        const int n = e && *e ? atoi(e) : 16;
+#else
+        const int n = e && *e ? atoi(e) : 0;
+#endif
+        return n < 2 ? 0 : (size_t)(n > 64 ? 64 : n) << 20;
+    }
+
+    void start(FILE* f, long long bytes)
+    {
+        size = wanted();
+        if (size) buf.reset(new (std::nothrow) uint8_t[size]);
+        if (!buf) return;
+        left = bytes;
+        low = size;
+        th = std::thread([this, f] { run(f); });
+    }
+
+    void run(FILE* f)
+    {
+#ifdef __SWITCH__
+        nx_place("movie");
+#endif
+        std::unique_lock<std::mutex> lk(mu);
+        while (!end) {
+            cv.wait(lk, [&] { return stop || size - cnt >= kBlock; });
+            if (stop) return;
+            uint8_t* to = buf.get() + (rd + cnt) % size;   /* (whole blocks until the last: one never wraps) */
+            const size_t want = left < (long long)kBlock ? (size_t)left : kBlock;
+            lk.unlock();
+            const auto t = Clock::now();
+            const size_t n = fread(to, 1, want, f);
+            const auto took = Clock::now() - t;
+            lk.lock();
+            cnt += n;
+            left -= (long long)n;
+            end = n < want || left <= 0;
+            if (took > slowest) slowest = took;
+            cv.notify_all();
+        }
+    }
+
+    /* The next `n` bytes; false at the end of the file, or once stopped. */
+    bool read(uint8_t* out, size_t n)
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return stop || cnt >= n || end; });
+        if (stop || cnt < n) return false;
+        const size_t a = std::min(n, size - rd);
+        memcpy(out, buf.get() + rd, a);
+        memcpy(out + a, buf.get(), n - a);
+        const bool room = size - cnt < kBlock;
+        rd = (rd + n) % size;
+        cnt -= n;
+        if (!end && cnt < low) low = cnt;
+        if (room && size - cnt >= kBlock) cv.notify_all();
+        return true;
+    }
+
+    void halt()                               /* wakes both sides: the movie is closed */
+    {
+        { std::lock_guard<std::mutex> lk(mu); stop = true; }
+        cv.notify_all();
+    }
+
+    void join() { if (th.joinable()) { halt(); th.join(); } }
+};
+
 struct SailMovie {
     FILE*       f = nullptr;
     long long   data_off = 0, data_end = 0;
@@ -174,6 +273,9 @@ struct SailMovie {
     bool        demux_done = false;           /* file read and decoder drained */
     int         decoded = 0;                  /* frames produced so far */
     int         last_out = -1;                /* last frame number handed out */
+    int         shown = 0, late = 0;          /* frames handed out, and left out to catch up */
+    Clock::time_point mark = Clock::now();    /* the log's last line about the reader's work, and since then: */
+    Clock::duration waited{}, dec_time{}, dec_max{}, conv_time{};
 
     std::vector<float> aring;
     size_t      a_rd = 0, a_cnt = 0;          /* in floats */
@@ -188,6 +290,7 @@ struct SailMovie {
     std::chrono::steady_clock::time_point t0;
     bool        started = false;
 
+    ReadAhead   ahead;
     VideoDecoder dec;                         /* thread-only */
 #ifdef SAIL_MOVIE_FILES
     FileReader  file;
@@ -248,16 +351,61 @@ int seek_to(FILE* f, long long off)
 struct Yuv { int y, y0, rv, gu, gv, bu; };
 constexpr Yuv kLimited{ 298, 16, 459, 55, 136, 541 }, kFull{ 256, 0, 403, 48, 120, 475 };
 
-/* 4:2:0 -> 32-bit ARGB/RGBA, BT.709 (limited range unless `k` says). */
-void convert(const SailMovie* m, const Picture& p, uint8_t* out, const Yuv& k = kLimited)
+#if defined(__aarch64__)
+/* The first pixels of a row, 16 at a time, the same as the loop below gives to the last bit; how many were done. */
+inline int convert_row_neon(const uint8_t* yr, const uint8_t* ur, const uint8_t* vr, uint8_t* o, int w, bool rgba,
+                            const Yuv& k)
 {
-    const int w = m->info.width, h = m->info.height;
-    for (int r = 0; r < h; r++) {
+    const uint8x8_t y0 = vdup_n_u8((uint8_t)k.y0), c128 = vdup_n_u8(128);
+    int c = 0;
+    for (; c + 16 <= w; c += 16, o += 64) {
+        const uint8x16_t y = vld1q_u8(yr + c);
+        const int16x8_t u = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(ur + (c >> 1)), c128));
+        const int16x8_t v = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(vr + (c >> 1)), c128));
+        const int16x8_t yl = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(y), y0));
+        const int16x8_t yh = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(y), y0));
+        const int32x4_t Y[4] = { vmull_n_s16(vget_low_s16(yl), (int16_t)k.y), vmull_high_n_s16(yl, (int16_t)k.y),
+                                 vmull_n_s16(vget_low_s16(yh), (int16_t)k.y), vmull_high_n_s16(yh, (int16_t)k.y) };
+        /* what the colour adds to each pair of pixels */
+        const int32x4_t r[2] = { vmull_n_s16(vget_low_s16(v), (int16_t)k.rv), vmull_high_n_s16(v, (int16_t)k.rv) };
+        const int32x4_t b[2] = { vmull_n_s16(vget_low_s16(u), (int16_t)k.bu), vmull_high_n_s16(u, (int16_t)k.bu) };
+        const int32x4_t g[2] = {
+            vmlal_n_s16(vmull_n_s16(vget_low_s16(u), (int16_t)-k.gu), vget_low_s16(v), (int16_t)-k.gv),
+            vmlal_high_n_s16(vmull_high_n_s16(u, (int16_t)-k.gu), v, (int16_t)-k.gv) };
+        const auto channel = [&Y](const int32x4_t* d) {   /* (Y + d + 128) >> 8, held in 0-255 */
+            const uint16x8_t lo = vqrshrun_high_n_s32(vqrshrun_n_s32(vaddq_s32(Y[0], vzip1q_s32(d[0], d[0])), 8),
+                                                      vaddq_s32(Y[1], vzip2q_s32(d[0], d[0])), 8);
+            const uint16x8_t hi = vqrshrun_high_n_s32(vqrshrun_n_s32(vaddq_s32(Y[2], vzip1q_s32(d[1], d[1])), 8),
+                                                      vaddq_s32(Y[3], vzip2q_s32(d[1], d[1])), 8);
+            return vqmovn_high_u16(vqmovn_u16(lo), hi);
+        };
+        const uint8x16_t R = channel(r), G = channel(g), B = channel(b), A = vdupq_n_u8(0xFF);
+        uint8x16x4_t px;
+        if (rgba) { px.val[0] = R; px.val[1] = G; px.val[2] = B; px.val[3] = A; }
+        else      { px.val[0] = A; px.val[1] = R; px.val[2] = G; px.val[3] = B; }
+        vst4q_u8(o, px);
+    }
+    return c;
+}
+#endif
+
+/* 4:2:0 -> 32-bit ARGB/RGBA, BT.709 (limited range unless `k` says): the rows `from` to `to`. */
+void convert_rows(const SailMovie* m, const Picture& p, uint8_t* out, const Yuv& k, int from, int to)
+{
+    const int w = m->info.width;
+    for (int r = from; r < to; r++) {
         const uint8_t* yr = p.y + p.y_pitch * r;
         const uint8_t* ur = p.u + p.uv_pitch * (r >> 1);
         const uint8_t* vr = p.v + p.uv_pitch * (r >> 1);
         uint8_t* o = out + (size_t)r * w * 4;
-        for (int c = 0; c < w; c++) {
+        int c = 0;
+#if defined(__aarch64__)
+        if (p.uv_step == 1) {
+            c = convert_row_neon(yr, ur, vr, o, w, m->coding == SAIL_MOVIE_RGBA, k);
+            o += (size_t)c * 4;
+        }
+#endif
+        for (; c < w; c++) {
             const int x = (c >> 1) * p.uv_step;
             const int Y = k.y * (yr[c] - k.y0);
             const int U = ur[x] - 128, V = vr[x] - 128;
@@ -269,6 +417,11 @@ void convert(const SailMovie* m, const Picture& p, uint8_t* out, const Yuv& k = 
             o += 4;
         }
     }
+}
+
+void convert(const SailMovie* m, const Picture& p, uint8_t* out, const Yuv& k = kLimited)
+{
+    convert_rows(m, p, out, k, 0, m->info.height);
 }
 
 /* A frame's buffer, recycled from the pool when there is one. */
@@ -295,12 +448,29 @@ void fill_black(const SailMovie* m, std::vector<uint8_t>& px)
 void queue_frame(SailMovie* m, std::vector<uint8_t> px, double pos = -1)
 {
     std::unique_lock<std::mutex> lk(m->mu);
+    const auto t = Clock::now();
     m->cv.wait(lk, [&] { return m->stop || m->vq.size() < kVideoQueue; });
     if (m->stop) return;
+    const auto t1 = Clock::now();
+    m->waited += t1 - t;
     const int no = m->decoded++;
     m->vq.push_back(Frame{ std::move(px), no, pos < 0 ? (double)no : pos });
-    if (m->decoded == 1 || m->decoded % 300 == 0)
-        fprintf(stderr, "[sail_movie] decoded %d frames%c", m->decoded, 10);
+    if (m->decoded == 1 || m->decoded % 300 == 0) {
+        /* The time the reader took for each since the last line: reading and sorting the file, decoding, converting */
+        const double n = m->decoded == 1 ? 1 : 300;
+        fprintf(stderr, "[sail_movie] decoded %d frames: %.1f ms each, of which %.1f to decode (%.1f at most) and %.1f "
+                "to convert; %d shown, %d left out for being late%c", m->decoded, ms(t1 - m->mark - m->waited) / n,
+                ms(m->dec_time) / n, ms(m->dec_max), ms(m->conv_time) / n, m->shown, m->late, 10);
+        if (m->ahead.buf) {
+            std::lock_guard<std::mutex> la(m->ahead.mu);
+            fprintf(stderr, "[sail_movie] the file: %.1f MB read ahead, %.1f at the least, the slowest read %.0f ms%c",
+                    m->ahead.cnt / 1048576.0, m->ahead.low / 1048576.0, ms(m->ahead.slowest), 10);
+            m->ahead.low = m->ahead.size;
+            m->ahead.slowest = {};
+        }
+        m->mark = t1;
+        m->waited = m->dec_time = m->dec_max = m->conv_time = {};
+    }
 }
 
 #ifdef SAIL_MOVIE_MF
@@ -582,6 +752,56 @@ void ff_close_decoder(SailMovie* m)
     d.warned = false;
 }
 
+/* SAIL_MOVIE_THREADS: how many threads decode a picture, by its slices (the reader's own is one of them). One, but three
+ * on the Switch, whose cores are slow for 1280x720 at 35 Mbit/s. */
+int decoder_threads()
+{
+    const char* e = getenv("SAIL_MOVIE_THREADS");
+#ifdef __SWITCH__
+    const int n = e && *e ? atoi(e) : 3;
+#else
+    const int n = e && *e ? atoi(e) : 1;
+#endif
+    return n < 1 ? 1 : n > 4 ? 4 : n;
+}
+
+/* How many threads the decoder really has: FFmpeg's `execute` shares jobs between them. */
+int threads_of(const AVCodecContext* ctx)
+{
+    return (ctx->active_thread_type & FF_THREAD_SLICE) && ctx->thread_count > 1 ? ctx->thread_count : 1;
+}
+
+#ifdef __SWITCH__
+/* Each of the decoder's threads takes one of these jobs, as none ends before all have begun, and with it the cores of
+ * the "movie" threads (nx_place.c): never the system's. */
+int place_job(AVCodecContext*, void* arg)
+{
+    std::atomic<int>& left = **(std::atomic<int>**)arg;
+    nx_place("movie");
+    for (left--; left > 0;) std::this_thread::yield();
+    return 0;
+}
+
+void place_threads(AVCodecContext* ctx)
+{
+    const int n = threads_of(ctx);
+    if (n < 2) return;
+    std::atomic<int> left{ n };
+    std::vector<std::atomic<int>*> args((size_t)n, &left);
+    ctx->execute(ctx, place_job, args.data(), nullptr, n, sizeof args[0]);
+}
+#endif
+
+/* Some rows of a picture to convert: a job for the decoder's threads */
+struct ConvertJob { const SailMovie* m; const Picture* p; uint8_t* out; int from, to; };
+
+int convert_job(AVCodecContext*, void* arg)
+{
+    const ConvertJob& j = *(const ConvertJob*)arg;
+    convert_rows(j.m, *j.p, j.out, kLimited, j.from, j.to);
+    return 0;
+}
+
 bool ff_open_decoder(SailMovie* m)
 {
     VideoDecoder& d = m->dec;
@@ -592,11 +812,18 @@ bool ff_open_decoder(SailMovie* m)
     d.parser = d.ff->av_parser_init(AV_CODEC_ID_MPEG2VIDEO);
     d.pkt = d.ff->av_packet_alloc();
     d.frame = d.ff->av_frame_alloc();
+    if (d.ctx) {
+        d.ctx->thread_count = decoder_threads();
+        d.ctx->thread_type = FF_THREAD_SLICE;
+    }
     if (!d.ctx || !d.parser || !d.pkt || !d.frame || d.ff->avcodec_open2(d.ctx, c, nullptr) < 0) {
         fprintf(stderr, "[sail_movie] FFmpeg's MPEG-2 decoder did not open%c", 10);
         ff_close_decoder(m);
         return false;
     }
+#ifdef __SWITCH__
+    place_threads(d.ctx);
+#endif
     return true;
 }
 
@@ -604,9 +831,17 @@ void emit_frame(SailMovie* m, const AVFrame* f)
 {
     VideoDecoder& d = m->dec;
     std::vector<uint8_t> px = frame_buffer(m);
+    const auto t = Clock::now();
     if (f->format == AV_PIX_FMT_YUV420P && f->width >= m->info.width && f->height >= m->info.height) {
-        convert(m, Picture{ f->data[0], f->data[1], f->data[2], (size_t)f->linesize[0], (size_t)f->linesize[1], 1 },
-                px.data());
+        const Picture p{ f->data[0], f->data[1], f->data[2], (size_t)f->linesize[0], (size_t)f->linesize[1], 1 };
+        const int n = threads_of(d.ctx), h = m->info.height;
+        if (n > 1) {
+            std::vector<ConvertJob> jobs((size_t)n);
+            for (int i = 0; i < n; i++) jobs[(size_t)i] = ConvertJob{ m, &p, px.data(), h * i / n, h * (i + 1) / n };
+            d.ctx->execute(d.ctx, convert_job, jobs.data(), nullptr, n, sizeof jobs[0]);
+        } else {
+            convert(m, p, px.data());
+        }
     } else {
         if (!d.warned)
             fprintf(stderr, "[sail_movie] picture %dx%d in format %d, the stream says %dx%d 4:2:0: shown black%c",
@@ -614,6 +849,7 @@ void emit_frame(SailMovie* m, const AVFrame* f)
         d.warned = true;
         fill_black(m, px);
     }
+    m->conv_time += Clock::now() - t;
     queue_frame(m, std::move(px));
 }
 
@@ -626,10 +862,17 @@ void decode(SailMovie* m, const uint8_t* data, int size)
         d.pkt->data = const_cast<uint8_t*>(data);
         d.pkt->size = size;
     }
+    auto t = Clock::now();
     if (d.ff->avcodec_send_packet(d.ctx, data ? d.pkt : nullptr) < 0) return;
-    while (!m->stop && d.ff->avcodec_receive_frame(d.ctx, d.frame) >= 0) {
+    for (;;) {
+        const bool got = !m->stop && d.ff->avcodec_receive_frame(d.ctx, d.frame) >= 0;
+        const auto took = Clock::now() - t;
+        m->dec_time += took;
+        if (took > m->dec_max) m->dec_max = took;
+        if (!got) return;
         emit_frame(m, d.frame);
         d.ff->av_frame_unref(d.frame);
+        t = Clock::now();
     }
 }
 
@@ -1106,12 +1349,23 @@ void feed_lpcm(SailMovie* m, const uint8_t* p, size_t n)
 
 void demux(SailMovie* m)
 {
+#ifdef __SWITCH__
+    nx_place("movie");
+#endif
     if (m->has_video && !video_open(m)) m->has_video = false;
 
     seek_to(m->f, m->data_off);
+    m->ahead.start(m->f, m->data_end - m->data_off);
+    const auto next = [m](uint8_t* pack, size_t n) {
+        if (!m->ahead.buf) return fread(pack, 1, n, m->f) == n;
+        const auto t = Clock::now();
+        const bool ok = m->ahead.read(pack, n);
+        m->waited += Clock::now() - t;
+        return ok;
+    };
     uint8_t pack[0x800];
     long long pos = m->data_off;
-    while (!m->stop && pos < m->data_end && fread(pack, 1, sizeof pack, m->f) == sizeof pack) {
+    while (!m->stop && pos < m->data_end && next(pack, sizeof pack)) {
         pos += sizeof pack;
         if (memcmp(pack, "\x00\x00\x01\xBA", 4) != 0) continue;
         size_t q = 14 + (pack[13] & 7);
@@ -1132,6 +1386,7 @@ void demux(SailMovie* m)
             else if (sid == 0xBD && pn > 4 && (int)pl[0] == m->lpcm_sub) feed_lpcm(m, pl + 4, pn - 4);
         }
     }
+    m->ahead.join();
     if (m->has_video && !m->stop) video_drain(m);
     video_close(m);
     {
@@ -1147,6 +1402,10 @@ extern "C" SailMovie* sail_movie_open(const char* host_path, int coding)
 {
     FILE* f = fopen(host_path, "rb");
     if (!f) return nullptr;
+#ifdef __SWITCH__
+    /* No buffer of the C library's: each of ReadAhead's reads is one call to the system's file service */
+    if (ReadAhead::wanted()) setvbuf(f, nullptr, _IONBF, 0);
+#endif
     SailMovie* m = new SailMovie();
     m->f = f;
     m->coding = coding;
@@ -1238,7 +1497,7 @@ extern "C" int sail_movie_video(SailMovie* m, uint8_t* dst, int pitch, int* fram
     bool got = false;
     Frame cur;
     while (!m->vq.empty() && m->vq.front().pos <= due && (!got || cur.pos + 3 <= due)) {
-        if (got) m->pool.push_back(std::move(cur.px));
+        if (got) { m->pool.push_back(std::move(cur.px)); m->late++; }
         cur = std::move(m->vq.front());
         m->vq.pop_front();
         got = true;
@@ -1257,6 +1516,7 @@ extern "C" int sail_movie_video(SailMovie* m, uint8_t* dst, int pitch, int* fram
     lk.lock();
     m->pool.push_back(std::move(cur.px));
     m->last_out = cur.no;
+    m->shown++;
     *frame_no = (int)std::llround(cur.pos);   /* (a PAMF's: its number) */
     return 1;
 }
@@ -1303,7 +1563,10 @@ extern "C" void sail_movie_close(SailMovie* m)
         m->stop = true;
     }
     m->cv.notify_all();
+    m->ahead.halt();
     if (m->th.joinable()) m->th.join();
+    if (m->shown)
+        fprintf(stderr, "[sail_movie] closed: %d frames shown, %d left out for being late%c", m->shown, m->late, 10);
 #ifdef SAIL_MOVIE_FILES
     file_close(m);
 #endif

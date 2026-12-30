@@ -1,5 +1,5 @@
 /*
- * ps3recomp - FFmpeg, loaded at run time (see ffmpeg_runtime.h)
+ * ps3recomp - FFmpeg, loaded at run time, or linked in (see ffmpeg_runtime.h)
  */
 
 #include "ffmpeg_runtime.h"
@@ -9,6 +9,53 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef PS3RECOMP_FFMPEG_LINKED
+
+/* The table filled when the program is linked: a system with no loading at run time (the Switch). libavcodec and
+ * libavutil alone: files in open formats aren't read. */
+const PS3FFmpeg* ps3_ffmpeg_get(void)
+{
+    static const PS3FFmpeg ff = {
+        .avcodec_version = avcodec_version,
+        .avcodec_find_decoder = avcodec_find_decoder,
+        .avcodec_alloc_context3 = avcodec_alloc_context3,
+        .avcodec_open2 = avcodec_open2,
+        .avcodec_free_context = avcodec_free_context,
+        .avcodec_send_packet = avcodec_send_packet,
+        .avcodec_receive_frame = avcodec_receive_frame,
+        .avcodec_flush_buffers = avcodec_flush_buffers,
+        .av_packet_alloc = av_packet_alloc,
+        .av_packet_free = av_packet_free,
+        .av_parser_init = av_parser_init,
+        .av_parser_parse2 = av_parser_parse2,
+        .av_parser_close = av_parser_close,
+        .avutil_version = avutil_version,
+        .av_frame_alloc = av_frame_alloc,
+        .av_frame_free = av_frame_free,
+        .av_frame_unref = av_frame_unref,
+        .av_log_set_level = av_log_set_level,
+    };
+    static int said;   /* (a log line and FFmpeg's log level only: a race costs a line) */
+    if (!said) {
+        said = 1;
+        const char* off = getenv("PS3RECOMP_FFMPEG");
+        if (off && strcmp(off, "0") == 0) {
+            printf("[ffmpeg] disabled by PS3RECOMP_FFMPEG=0\n");
+            said = -1;
+        } else {
+            const unsigned v = avcodec_version();
+            av_log_set_level(AV_LOG_ERROR);
+            printf("[ffmpeg] libavcodec %u.%u.%u, linked in (%s)\n", v >> 16, (v >> 8) & 0xFF, v & 0xFF,
+                   avcodec_license());
+        }
+    }
+    return said > 0 ? &ff : NULL;
+}
+
+int ps3_ffmpeg_readers(void) { return 0; }
+
+#else /* loaded at run time */
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -277,6 +324,8 @@ int ps3_ffmpeg_readers(void)
     return 0;
 #endif
 }
+
+#endif /* PS3RECOMP_FFMPEG_LINKED */
 
 #else
 

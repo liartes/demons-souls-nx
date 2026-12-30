@@ -21,8 +21,9 @@
  * of sound a pass, 0 before; 2026-12-09). Where the process may not use core 3 the kernel refuses the mask
  * ("refused" in the log) and the thread stays where it was. A priority of 0 leaves the thread's own. A rule of
  * DESNX_PLACE for the same name replaces the default one; the others stay. */
+/* movie (sail_movie.cpp's reader and FFmpeg's threads, while a movie plays): off core 3 too. */
 /* dkprep (rsxc_dk.c's shader preparation at the start): the lowest priority, any core. FRAME_PLACES (below): at 30 images a second. */
-#define DEFAULT_PLACES "HighGraphics=0@7,spu2=0@7,RSX=0@7,spu11=0@15,dkprep=59@15,spu10=58"
+#define DEFAULT_PLACES "HighGraphics=0@7,spu2=0@7,RSX=0@7,spu11=0@15,movie=0@7,dkprep=59@15,spu10=58"
 
 static __thread s32 t_before;           /* the priority before a place was taken, 0: none was */
 static __thread s32 t_core_before = -3; /* the ideal core and mask before a place set them; -3: none did */

@@ -38,6 +38,7 @@ it. Each folder of `third_party/` keeps its own license file.
 | [libnx](https://github.com/switchbrew/libnx) and the devkitA64 runtime (newlib, libstdc++) | ISC; newlib's and GCC's runtime licenses |
 | [deko3D](https://github.com/devkitPro/deko3d) | zlib |
 | [SDL2](https://www.libsdl.org) and [zlib](https://zlib.net) | zlib |
+| [FFmpeg](https://ffmpeg.org) 8.1.4, its MPEG-2 video decoder alone (libavcodec, libavutil), for the game's movies | LGPL-2.1 or later (`third_party/ffmpeg/COPYING.LGPLv2.1`). [Its source](https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz) is used unchanged, built by `third_party/ffmpeg/build.sh` with none of its GPL or non-free parts, and the NRO can be linked again with a changed one by the steps of [docs/build.md](docs/build.md) |
 | [Mesa](https://mesa3d.org), which SDL2's package links | MIT |
 
 ## Fonts

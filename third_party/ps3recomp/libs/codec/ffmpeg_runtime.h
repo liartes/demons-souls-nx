@@ -2,7 +2,8 @@
  * ps3recomp - FFmpeg, loaded at run time
  *
  * The codec modules (cellVdec, and cellSail's movies off Windows; cellAdec,
- * cellDmux later) decode through libavcodec when the host has it. It is never linked: the library is opened
+ * cellDmux later) decode through libavcodec when the host has it. It is not linked (but see
+ * PS3RECOMP_FFMPEG_LINKED below): the library is opened
  * with dlopen / LoadLibrary the first time a decoder is created, and only the
  * handful of functions the modules call are resolved into a table. So
  *
@@ -29,6 +30,10 @@
  * format, sail_movie.cpp) goes without. ps3_ffmpeg_readers says which, in
  * every build.
  *
+ * PS3RECOMP_FFMPEG_LINKED, with PS3RECOMP_FFMPEG_RUNTIME: libavcodec and
+ * libavutil are linked in instead, where a program cannot load a library as it
+ * runs (the Switch). The same table, filled by the linker; no readers.
+ *
  * Run-time switches:
  *   PS3RECOMP_FFMPEG=0             never load FFmpeg (callback-only behaviour)
  *   PS3RECOMP_FFMPEG_AVCODEC=p     open libavcodec from path p instead
@@ -49,7 +54,7 @@
 /* The readers' headers, when they are there and new enough: FFmpeg 5.1 (libavutil 57.24, libswresample 4.5) or later,
  * and libavformat's major libavcodec's (one release: a libavformat of another would load its own libavcodec). Older
  * or mixed headers build without them, as headers without libavformat do. */
-#if defined(__has_include)
+#if defined(__has_include) && !defined(PS3RECOMP_FFMPEG_LINKED)
 #if __has_include(<libavformat/avformat.h>) && __has_include(<libswresample/swresample.h>) && \
     LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 24, 100)
 #include <libavformat/version.h>

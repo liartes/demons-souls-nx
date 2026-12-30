@@ -55,5 +55,10 @@ PPU_NEON_INL void ppu_vmaddfp_n(void* d, const void* a, const void* c, const voi
 {
     ppu_vst_n(d, vfmaq_f32(ppu_vld_n(b), ppu_vld_n(a), ppu_vld_n(c)));
 }
+/* vperm with vA and vB the same register: byte i takes byte c[i] & 15 of it, a tbl on one register, not on a pair */
+PPU_NEON_INL void ppu_vperm1_n(void* d, const void* a, const void* c)
+{
+    vst1q_u8((uint8_t*)d, vqtbl1q_u8(vld1q_u8((const uint8_t*)a), vandq_u8(vld1q_u8((const uint8_t*)c), vdupq_n_u8(0x0F))));
+}
 #endif
 #endif

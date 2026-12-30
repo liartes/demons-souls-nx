@@ -4,8 +4,8 @@ if(NOT DEFINED CMAKE_TOOLCHAIN_FILE AND DEFINED ENV{DEVKITPRO})
 	set(CMAKE_TOOLCHAIN_FILE "$ENV{DEVKITPRO}/cmake/Switch.cmake")
 endif()
 
-project(demons-souls-nx VERSION 0.1.0 LANGUAGES C CXX ASM)
-set(DESNX_BUILD 137)     # one more for each NRO given to someone: the log and the crash report say it
+project(demons-souls-nx VERSION 0.1.1 LANGUAGES C CXX ASM)
+set(DESNX_BUILD 139)     # one more for each NRO given to someone: the log and the crash report say it
 
 if(NOT NINTENDO_SWITCH)
 	message(FATAL_ERROR "DemonSoulsNX targets the Nintendo Switch: configure it with the devkitA64 toolchain.")
@@ -119,6 +119,11 @@ if(DESNX_RUNTIME)
 	target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_RSX_HAL_SPV=1)
 	target_link_libraries(ps3recomp_runtime PRIVATE
 		glslang glslang-default-resource-limits SPIRV-Tools-opt SPIRV-Tools-static)
+	# The game's movies: FFmpeg's MPEG-2 decoder, linked in
+	option(DESNX_MOVIES "play the game's movies (fetches FFmpeg's source and builds its MPEG-2 decoder)" ON)
+	if(DESNX_MOVIES)
+		include(cmake/desnx_ffmpeg.cmake)
+	endif()
 	add_custom_target(desnx_runtime ALL DEPENDS ps3recomp_runtime)
 endif()
 

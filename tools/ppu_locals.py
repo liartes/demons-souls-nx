@@ -274,6 +274,11 @@ def rewrite(head, body):
 # DESNX_PPU_POISON=1 (when the chunks are made): a register found useless is not left alone but filled with POISON, so
 # that a wrong fact shows at once.
 POISON = os.environ.get("DESNX_PPU_POISON", "0") == "1"
+# A call writes its return address to ctx->lr first. Where tools/ppu_flow.py shows that nothing the call reaches reads lr
+# (a function that calls nothing never saves it), that store is left out: 68,000 of the 223,000 (2026-12-29). A freeze's
+# report (ctx->lr of each thread) then names an earlier call. DESNX_PPU_NOLR=0 (when the chunks are made): all are kept.
+NOLR = os.environ.get("DESNX_PPU_NOLR", "1") != "0"
+SETLR = re.compile(r"ctx->lr = 0x[0-9A-Fa-f]+; ")
 SAVE_STMT = re.compile(r"^\s*(?:vm_run_put64\(|vm_write64_stk\(|\{ uint64_t (?:tmp|ea)\b)")
 
 
@@ -429,6 +434,8 @@ def rewrite_flow(head, body, facts):
                 bad = d & (lo | c) & ~need & used & ~2 & ~(W.LR if f.setlr[i] else 0)
                 if bad:
                     out.append(sp + poison(bad))
+            if NOLR and f.setlr[i] and not use(f.tgt[i]) & W.LR:
+                l = SETLR.sub(poison(W.LR) + " " if POISON else "", l, count=1)
             out.append(l)
             if used & vol:
                 out.append(sp + rl(vol))
@@ -488,6 +495,9 @@ def hot_body(body):
 # DESNX_PPU_NEON=0 (when the chunks are made): none; DESNX_PPU_VFMA=0: vmaddfp stays the loop.
 NEON = os.environ.get("DESNX_PPU_NEON", "1") != "0"
 VFMA = os.environ.get("DESNX_PPU_VFMA", "1") != "0"
+# A vperm whose two sources are one register (5,762 of 8,037): a tbl on that register. DESNX_PPU_VPERM1=0: on the pair.
+VPERM1 = os.environ.get("DESNX_PPU_VPERM1", "1") != "0"
+VPERM_SAME = re.compile(r"\bppu_vperm_n\((&[^,;]+), (&[^,;]+), \2, (&[^,;)]+)\);")
 NEON_CALLS = re.compile(r"\b(ppu_vperm|ppu_lvlx|ppu_lvrx|ppu_vmaxfp|ppu_vminfp)\(")
 VMADD = re.compile(r"\{ float a\[4\],b\[4\],c\[4\],d\[4\]; ppu_vldf4\(([^,;]+),a\); ppu_vldf4\(([^,;]+),b\); "
                    r"ppu_vldf4\(([^,;]+),c\); for\(int i=0;i<4;i\+\+\) d\[i\]=a\[i\]\*c\[i\]\+b\[i\]; "
@@ -529,6 +539,8 @@ def neon_text(text):
         return text
     body = text[at:]
     body = NEON_CALLS.sub(lambda m: m.group(1) + "_n(", body)
+    if VPERM1:
+        body = VPERM_SAME.sub(r"ppu_vperm1_n(\1, \2, \3);", body)
     if VFMA:
         body = VMADD.sub(lambda m: "ppu_vmaddfp_n(%s, %s, %s, %s);" % (m.group(4), m.group(1), m.group(3), m.group(2)), body)
     return text[:at] + "\n" + head + body

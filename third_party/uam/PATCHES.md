@@ -77,6 +77,17 @@ Every change to upstream files is marked `SwitchWakerHD patch N`.
     cache for each thread (`src/gpu/nx_thread_alloc.cpp`): newlib's has one lock, and with it three threads at 97 % of
     the CPU compiled no faster than one.
 
+11. **Factors of chained multiplies add up** (`nv50_ir_peephole.cpp`, `tryCollapseChainedMULs`; Demon's Souls NX,
+   2026-12-30): a multiply by a power of two becomes the factor (`postFactor`) of the multiply before or after it. With one on
+   each side, `((x / 2) * c) / 8`, the second factor was written over the first, and the result was twice too large. They add
+   up now, and past what the instruction can hold (1/8 to 8) the multiply stays. Demon's Souls ends the average luminance of
+   its image this way, so it read the square of it and kept its exposure at the maximum (issue 11: white walls in the Nexus).
+   (lp3-nx found and fixed the same fault before: patch 9 of the Dark Souls II port's uam.)
+
+12. **An inverted zero test of a SET_AND / SET_OR / SET_XOR** (from wwe2k14-nx, by the Dark Souls II port's uam patch 10;
+   `ConstantFolding::opnd`, `case OP_SET`): `!(a && p)` was folded to `!a && p`; such an origin now folds only for `> 0` and
+   `!= 0`. No fault seen in Demon's Souls from it.
+
 Check: `uam_dksh_test` (`-DWWHD_UAM_TEST=ON`) compiles a directory of GLSL files in one process and
 compares the DKSH bytes with reference files written by the `uam` tool (target `uam_tool`), one
 process per shader.

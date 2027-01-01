@@ -105,8 +105,8 @@ NATIVE(002989D0) { ahead_all<1, 0x0u, 0x4Cu, 0x36Cu>((uint32_t)ctx->gpr[3]); ret
  * turn, by N times the image's time. Its names for them are in the debug menu's strings: 0x016D83D8, 0x016D83F8, 0x016D8428.
  *
  * DES_CHR_FULL=<n>, DES_CHR_SEEN=<n>, DES_CHR_DIST=<m> (live; unset: the game's): those three numbers.
- * DES_CHR_NEAR=<m> (live; default 30, the user's choice of 2026-12-23; -1: the game's rule alone): one of the first ten is at
- * level 0 only if it is nearer to the player than that.
+ * DES_CHR_NEAR=<m> (live; default -1, the game's rule alone, the user's choice of 2026-12-31; it was 30 from 2026-12-23
+ * until then): one of the first ten is at level 0 only if it is nearer to the player than that.
  * DESNX_CHR_LOG=1: every 300 images how many characters are at each level, and every 1800 those stepped, one by one. */
 static bool chr_at(uint32_t o, float* v)
 {
@@ -155,7 +155,7 @@ static void chr_lod(uint32_t m)
     PS3_KNOB(full, ps3_env_int("DES_CHR_FULL", -1));
     PS3_KNOB(seen, ps3_env_int("DES_CHR_SEEN", -1));
     PS3_KNOB(dist, ps3_env_int("DES_CHR_DIST", -1));
-    PS3_KNOB(near_m, ps3_env_int("DES_CHR_NEAR", 30));
+    PS3_KNOB(near_m, ps3_env_int("DES_CHR_NEAR", -1));
     PS3_KNOB(log, ps3_env_int("DESNX_CHR_LOG", 0));
     if (!own) own = g32(m + 0x24Cu);
     const uint32_t first = full >= 0 ? (uint32_t)full : own;

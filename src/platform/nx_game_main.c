@@ -33,6 +33,7 @@
 #include "ps3emu/ppu_lift.h"
 
 #include "../hos/hos_guest.h"
+#include "nx_place.h"
 #include "nx_cache_mem.h"
 #include "nx_crash.h"
 #include "nx_display.h"
@@ -475,6 +476,7 @@ static void *watch_thread(void *arg)
         last_detached = detached;
         nx_game_threads_cpu_report(window_ns);
         nx_game_threads_stack_report();
+        nx_alt_window();
         nx_waits_report(10ull * 1000 * 1000 * 1000);
         NxGuestStats now;
         nx_guest_stats(&now);
@@ -573,13 +575,13 @@ int __wrap_main(int argc, char **argv)
      * The bow's aim view and the Brass Telescope blur the screen's edges through the same passes, whatever DES_DOF says:
      * the "?" keeps the draws while they do (des_options.cpp's des_screen_blur_on). Without them the composite showed
      * whatever was in the blur's texture's memory.
-     * Off by default since 2026-12-11 (the user's choice): 1.37 ms of GPU an image on the Erista. DES_DOF=1 brings it
-     * back.
+     * On by default again since 2026-12-31 (the user's choice): 1.5 ms of GPU an image on the Erista, of 17.5 at the
+     * Palace, and at 30 images a second no more late ones there. Off from 2026-12-11 until then. DES_DOF=0 takes it off.
      * DES_BLOOM=0 (a study, 2026-12-11): no bloom. Its passes after the 320x180 copy (which the exposure's 64x64
      * luminance also reads, so it stays): the bright pass b1f7bf3d, the blurs 5ed88748 and cfc47e57, the 160x90 copy;
      * the last blur's target, which the tone map (bd48771e) adds to the scene, is cleared to black in its place (!). */
     if (!getenv("DES_DOF"))
-        setenv("DES_DOF", "0", 1);
+        setenv("DES_DOF", "1", 1);
     if (!getenv("RSX_SKIP_FP")) {
         char skip[256] = "";
         if (atoi(getenv("DES_DOF")) == 0)

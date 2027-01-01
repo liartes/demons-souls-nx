@@ -109,7 +109,7 @@ game 4 CPU cores ([step 5](#how-to-install)). The port aims at 30 frames a secon
 most of the time. Short drops remain, mostly when a new part of the level comes in, when many objects break at once, or when many enemies
 are close together. An overclock of the RAM to 2400 MHz (for example with sys-clk-OC), which is your choice, makes them rarer.
 
-Two effects are off by default to get there: the camera's motion blur and the depth of field. [Settings](#settings) has them.
+One effect is off by default to get there: the camera's motion blur. [Settings](#settings) has it.
 
 Docked mode has not been tested.
 
@@ -133,13 +133,20 @@ Everything has its value in the game already: `settings.txt` is optional. The ga
 | `DES_SKIP_INTRO=1` | no logos at the start |
 | `DES_SKIP_INTRO_MOVIE=1` | no opening movie |
 | `DES_MOTION_BLUR=1` | the camera's motion blur, as on the PlayStation 3 |
-| `DES_DOF=1` | the depth of field, as on the PlayStation 3 |
+| `DES_DOF=0` | no depth of field: less work for the GPU |
+| `DES_CHR_NEAR=30` | the characters more than 30 metres away move 15 times a second instead of 30: less work for the CPU |
 | `PAD_MAP=cross=circle,circle=cross` | A confirms and B cancels |
 | `DES_GLYPHS=playstation` | the game's own button pictures |
 | `DES_DEBRIS_KEEP=0` | every piece of a broken object stays: by default, in a very big explosion, the pieces past 64 fall through the ground and disappear |
 | `DES_DEBRIS_FAR=0` | what breaks far from you leaves as many pieces as what breaks near you: by default, past 15 metres, a quarter of them |
 | `DES_HIT_FX_KEEP=0` | every spark on a character that is hit many times at once, for example by a dragon's fire: by default, 4 of the same ones at a time |
+| `DES_GOD=1` | easier: your health, magic and stamina no longer go down; a fall into the void still kills |
+| `DES_ATK=2` | easier: the damage of your hits, times this number (0 to 1000) |
+| `DES_SOULS=100000` | easier: at the start, the souls you hold are made up to this number |
 | `DESNX_LOG=all` | every line in the log; without it, the warnings only |
+
+The game saves by itself: before you use one of the three "easier" settings, copy `gamedata/` if you want to keep your game as it is.
+A `settings.txt` written by an older version does not have the newer settings: add the line yourself.
 
 ## Known issues
 

@@ -1856,12 +1856,13 @@ void cellGcm_rsx_process_fifo(void)
     gcm_rsx_process_fifo_unlocked();
     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
 }
+#line 1859
 
 /* The RSX register state the walker decodes into (file scope so a frame
  * capture can snapshot it and a replay can restore it; see RSX_REPLAY_CAP). */
 static rsx_state s_state;
 static int  s_inited = 0;
-static void rcap_method(u32 mfull, u32 data);
+static void rcap_method(u32 mfull, u32 data); static u32 gcm_compact(u32 g, u32 w, const u8* p);
 static void rcap_cut_after(u32 mfull, u32 data);
 static int  s_rcap_on = 0;
 static volatile int s_rcap_cut_pending = 0;
@@ -2027,6 +2028,16 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     budget--;
                     continue;
                 }
+                if (RSX_IS_COMPACT(w)) {
+                    if (g < put) s_last_ring_off = g + 4u;
+                    s_tr_off[s_tr_i % GCM_TRACE_N] = g;
+                    s_tr_w[s_tr_i % GCM_TRACE_N] = w;
+                    s_tr_i++;
+                    g = gcm_compact(g, w, o + 4u + (w & 0xFFu) * 4u <= 0x100000u ? at + o + 4u : NULL);
+                    s_fifo_getoff = g;
+                    budget--;
+                    continue;
+                }
                 /* A method packet, not a jump, a call, a return or a flip,
                  * and on subchannel 0. */
                 if ((w & 0xA003E003u) || !count || o + 4u + count * 4u > 0x100000u) break;
@@ -2107,6 +2118,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
         s_tr_i++;
         u32 type = w >> 29;
 
+        if (RSX_IS_COMPACT(w)) { s_fifo_getoff = gcm_compact(s_fifo_getoff, w, NULL); continue; }
         if ((w & 0xFFFF0000u) == 0xFEAD0000u) {
             /* lv1 driver flip: statically-linked libgcm cellGcmSetFlip writes
              * this word into the FIFO instead of calling any import. Fire the
@@ -4569,4 +4581,81 @@ void cellGcm_replay_method(u32 mfull, u32 data)
     PS3_KNOB(s1_2d, ps3_env_int("GCM_SUBCH1_2D", 0));
     if (subch == 0 || (subch == 1 && !s1_2d)) rsx_process_method(&s_state, m, data);
     else gcm_2d_method(subch, m, data);
+}
+
+static void compact_capture(void* u, u32 method, u32 data) { (void)u; rcap_method(method, data); }
+/* RSX_COMPACT_FPK, constants patched in a fragment program ({offset in local memory, four words} one after another): the
+ * writes, and the 2D engine's state as the title's packets leave it. RSX_COMPACT_CHECK=1: each packet's words then go
+ * through what gcm_2d_method makes of them, on a copy of the state, and memory and state must agree. */
+static u32 s_fpk_bad, s_fpk_done;
+static struct { u32 dma, fmt, pitch, off, pt, sz; } s_fpk_st;
+static void fpk_check_word(void* u, u32 method, u32 data)
+{
+    (void)u;
+    switch (method) {
+    case 0x6188u: s_fpk_st.dma = data; return;
+    case 0x630Cu: s_fpk_st.off = data; return;
+    case 0x6300u: s_fpk_st.fmt = data; return;
+    case 0x6304u: s_fpk_st.pitch = data; return;
+    case 0xA304u: s_fpk_st.pt = data; return;
+    case 0xA308u: s_fpk_st.sz = data; return;
+    case 0xA30Cu: return;
+    }
+    const u32 dst = cellGcmResolveLocated(s_fpk_st.dma != 0xFEED0001u, s_fpk_st.off) + (s_fpk_st.pt >> 16) * (s_fpk_st.pitch >> 16) +
+                    ((s_fpk_st.pt & 0xFFFFu) + ((method - 0xA400u) >> 2)) * 4u;
+    if (vm_read32(dst) != data && ++s_fpk_bad <= 20u)
+        fprintf(stderr, "[compact] pixel constant DIFFERS at 0x%08X: %08X, not %08X\n", dst, vm_read32(dst), data);
+}
+static void fpk_word(void* u, u32 method, u32 data) { (void)u; gcm_2d_method((method >> 13) & 7u, method & 0x1FFFu, data); }
+static void gcm_compact_fpk(const u8* p, u32 words)
+{
+    static int plain = -1, check = -1;
+    PS3_KNOB(plain, (ps3_env_int("GCM2D_TRACE", 0) || getenv("GCM2D_WATCH") || ps3_env_int("NV3089_DBG", 0)) ? 1 : 0);
+    PS3_KNOB(check, ps3_env_int("RSX_COMPACT_CHECK", 0));
+    if (plain || !g_rsx_sync_write_hook || g_resv_store_active > 0 || s_config.localAddress & 15u) {
+        rsx_compact_expand(RSX_COMPACT_FPK, p, words, fpk_word, NULL);
+        return;
+    }
+    u32 at = 0;
+    for (u32 i = 0; i + 5u <= words; i += 5u) {
+        memcpy(&at, p + 4u * i, 4);
+        at = __builtin_bswap32(at);
+        const u32 dst = s_config.localAddress + (at & ~3u);
+        if ((dst & 15u) || (dst < g_ww_hi && g_ww_lo < dst + 16u)) { rsx_compact_expand(RSX_COMPACT_FPK, p + 4u * i, 5u, fpk_word, NULL); continue; }
+        g_rsx_sync_write_hook(dst, 16u);
+        VM_WRITE_COH(dst, p + 4u * i + 4u, 16u);
+    }
+    s_gcm2d.dst_dma = 0xFEED0000u; s_gcm2d.color_fmt = 11u; s_gcm2d.pitch = 0x10001000u;
+    s_gcm2d.dst_offset = at & ~63u; s_gcm2d.point = (at & 63u) >> 2; s_gcm2d.size_out = 0x10004u;
+    if (check) {
+        rsx_compact_expand(RSX_COMPACT_FPK, p, words, fpk_check_word, NULL);
+        if (s_fpk_st.dma != s_gcm2d.dst_dma || s_fpk_st.fmt != s_gcm2d.color_fmt || s_fpk_st.pitch != s_gcm2d.pitch ||
+            s_fpk_st.off != s_gcm2d.dst_offset || s_fpk_st.pt != s_gcm2d.point || s_fpk_st.sz != s_gcm2d.size_out) s_fpk_bad++;
+        if ((++s_fpk_done & 0x3FFFu) == 0x800u)
+            fprintf(stderr, "[compact] pixel constants written: %u packets checked, %u differ\n", s_fpk_done, s_fpk_bad);
+    }
+}
+#line 4586
+/* One of our own packets (RSX_COMPACT, rsx_commands.h) at the FIFO offset g, its header w; `p` its words when they are
+ * whole in one page, else NULL. Returns the offset after it. */
+static u32 gcm_compact(u32 g, u32 w, const u8* p)
+{
+    const u32 n = w & 0xFFu;
+    u32 words[RSX_COMPACT_WORDS];
+    if (n <= RSX_COMPACT_WORDS) {
+        if (!p) {
+            for (u32 i = 0; i < n; i++) {
+                const u32 ea = gcm_io2ea(g + 4u + 4u * i);
+                words[i] = ea ? __builtin_bswap32(vm_read32(ea)) : 0u;
+            }
+            p = (const u8*)words;
+        }
+        if (s_rcap_on) rsx_compact_expand((w >> 8) & 0xFFu, p, n, compact_capture, NULL);
+        switch ((w >> 8) & 0xFFu) {
+        case RSX_COMPACT_FPK: gcm_compact_fpk(p, n); break;
+        case RSX_COMPACT_VC:  rsx_compact_constants(&s_state, p, n); break;
+        default:              rsx_compact_run(&s_state, (w >> 8) & 0xFFu, p, n);
+        }
+    }
+    return g + 4u + 4u * n;
 }

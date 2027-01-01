@@ -1286,7 +1286,7 @@ static inline void mfc_lean_move(spu_context* spu, uint32_t lsa, uint32_t ea32, 
         SPU_WAKE_CHECK(ea32, size);
     }
 }
-/* The transfers most of them are: whole quadwords, 256 bytes at most, inside one 64 KB page. mfc_fast_xfer's rules and
+/* The transfers most of them are: whole quadwords inside one 64 KB page. mfc_fast_xfer's rules and
  * mfc_lean_move's work in one function, with what only a setting changes (the diagnostics, SPU_XFER_LOG, SPU_ATOM_EA's
  * watch, SPU_OVL_GATE) asked once a change of the settings: s_mfc_calm_gen is ps3_env_gen when none of them wants to see
  * the transfers. 0: not done, nothing changed. SPU_XFER_QUICK (live): 1 (default), 0 leaves them all to mfc_fast_xfer. */
@@ -1310,7 +1310,7 @@ static inline int mfc_quick_xfer(mfc_engine* mfc, spu_context* spu, uint32_t cmd
     if (__builtin_expect(s_mfc_calm_gen != gen, 0) && (s_mfc_stir_gen == gen || !mfc_calm_load())) return 0;
     const uint32_t lsa_raw = spu->mfc_lsa, ea = spu->mfc_eal, size = spu->mfc_size, lsa = lsa_raw & SPU_LS_MASK;
     const uint32_t page = ea >> 16, img = (uint32_t)spu->image_id;
-    if (size - 1u >= 256u || ((size | lsa_raw | ea) & 15u) || !page || (ea + size - 1u) >> 16 != page || lsa + size > SPU_LS_SIZE ||
+    if (size - 1u >= MFC_MAX_DMA_SIZE || ((size | lsa_raw | ea) & 15u) || !page || (ea + size - 1u) >> 16 != page || lsa + size > SPU_LS_SIZE ||
         !((g_vm_page_bitmap[page >> 3] >> (page & 7u)) & 1u) || spu->policy_mode || img - 22u < 2u) return 0;
     const uint32_t bit = 1u << (spu->mfc_tag & 0x1Fu);
     uint8_t *const ls = spu->ls + lsa, *const mem = vm_base + ea;

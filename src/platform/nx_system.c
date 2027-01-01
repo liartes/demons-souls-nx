@@ -11,6 +11,7 @@
 
 #include <switch.h>
 
+#include "nx_image.h"
 #include "nx_log.h"
 #include "nx_system.h"
 
@@ -44,6 +45,8 @@ void nx_system_log(const NxSystem *s)
            s->application ? "application (full memory)" : "applet (reduced memory)");
     nx_log("memory: %lu MB for the process, %lu MB in use\n",
            (unsigned long)(s->memory_total >> 20), (unsigned long)(s->memory_used >> 20));
+    if (nx_image_packed_kb)
+        nx_log("program: from a packed NRO (%.1f MB), unpacked in %u ms\n", nx_image_packed_kb / 1024.0, nx_image_unpack_ms);
     u64 cores = 0, prios = 0;
     svcGetInfo(&cores, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&prios, InfoType_PriorityMask, CUR_PROCESS_HANDLE, 0);

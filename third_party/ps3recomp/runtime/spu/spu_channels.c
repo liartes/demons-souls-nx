@@ -4047,6 +4047,36 @@ void spu_trace_rt(spu_context* ctx, uint32_t rt)
             (unsigned long long)v._u64[1]);
 }
 
+/* A transfer of any size, cut as the programs' own routines cut it (spu_dma_hook.c): each piece is a plain GET or PUT with its
+ * latches. by_lsa: pieces of 1, 2, 4 and 8 first, up to a quadword of the local store. 0: not taken, nothing done. */
+int spu_dma_cut(spu_context* ctx, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t tag, uint32_t cmd, int by_lsa)
+{
+    if (spu_ch_diag() || !mfc_is_plain_xfer(cmd)) return 0;
+    if (!size) return 1;
+    mfc_engine* const e = mfc_for(ctx);
+    ctx->mfc_tag = tag & 0x1Fu;
+    do {
+        uint32_t n = size > 16383u ? 16384u : size > 15u ? size & ~15u : size > 7u ? 8u : size > 3u ? 4u : size > 1u ? 2u : 1u;
+        if (by_lsa && (lsa & 15u))
+            n = lsa & 1u ? 1u : (lsa & 2u) && size > 1u ? 2u : (lsa & 4u) && size > 3u ? 4u : (lsa & 8u) && size > 7u ? 8u : n;
+        ctx->mfc_lsa = lsa; ctx->mfc_eah = (uint32_t)(ea >> 32); ctx->mfc_eal = (uint32_t)ea; ctx->mfc_size = n;
+        if (mfc_fast_xfer(e, ctx, cmd) < 0) mfc_submit(e, ctx, cmd);
+        size -= n; lsa += n; ea += n;
+    } while (size);
+    return 1;
+}
+
+/* For a hook that makes its own plain transfers on tag 0 (spu_ring_hook.c, SPU_DIRECT_XFER): the context's completed tags
+ * when nothing wants to see its transfers (mfc_quick_xfer's conditions that only a setting or the context changes) and
+ * tag 0 has no parked list, else NULL. */
+uint32_t* spu_xfer_direct(spu_context* ctx)
+{
+    const unsigned gen = ps3_env_gen;
+    if (spu_ch_diag() || (s_mfc_calm_gen != gen && (s_mfc_stir_gen == gen || !mfc_calm_load()))) return NULL;
+    if (g_spu_ovl_note || ctx->policy_mode || (uint32_t)ctx->image_id - 22u < 2u || (ctx->list_stall_mask & 1u)) return NULL;
+    return &mfc_for(ctx)->tag_completed;
+}
+
 #ifdef __cplusplus
 }
 #endif

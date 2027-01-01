@@ -47,6 +47,27 @@ Copy `build/demonsouls_game.nro` to `sdmc:/switch/demons-souls/demons-souls.nro`
 
 `python3 tools/check_nro.py build/demonsouls_game.nro` checks the NRO's header, icon and exception entry.
 
+## The packed NRO
+
+The releases hold a packed NRO: 44 MB on the card instead of 152, for the same program. It needs two more things, the `zstd` program on
+your computer and devkitPro's `switch-zstd` (`dkp-pacman -S switch-zstd`), then:
+
+```sh
+cmake --build build --target demonsouls_packed_nro
+```
+
+`build/demonsouls_packed.nro` is a small loader (`src/pack`) with the program inside, compressed with zstd after its calls and page
+addresses are made easier to compress (`tools/pack_nro.py`). The build checks that what comes out is the plain NRO's program, byte for
+byte. At the start, the loader unpacks the program into the heap, has the kernel map it as code, and starts it with hbloader's own list;
+the log then has a line `program: from a packed NRO`. `-DDESNX_PACK_LEVEL=3` packs in a second instead of a minute, for a file a quarter
+larger.
+
+- Ryujinx refuses the mapping: give it the plain `demonsouls_game.nro`.
+- If the loader cannot start the program, it says why on the screen, with a number: 2351-0001 no program inside, 0002 no heap or no
+  process handle, 0003 too little memory (what the Album's homebrew menu gives), 0004 a damaged file, 0005 not the expected program,
+  0006 no free address, 0007 mapping refused, 0008 permissions refused.
+- `src/pack/test/test_nx_pack.c` runs the loader on a PC against a small kernel, with each of these failures but 0006.
+
 ## The profile
 
 The releases are compiled with a profile (GCC's PGO): a first build counts what the game runs, and the second one is shaped by the

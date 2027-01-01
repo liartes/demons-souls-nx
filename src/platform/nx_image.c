@@ -9,6 +9,8 @@
  * The first image stays: hbloader unmaps it. Two things still come to it. A fault, as hbloader sends those to the
  * address it knows: __libnx_exception_entry goes on to the copy's (nx_image_fault_entry). And the end of the program.
  *
+ * The packed NRO (src/pack) has the program unpacked on such an address in the first place: nothing to copy then.
+ *
  * This runs before libnx and newlib are set up: no malloc, no log, no settings. Not in an emulator (no process handle). */
 
 #include <elf.h>
@@ -16,9 +18,9 @@
 
 #include <switch.h>
 
+#include "../pack/nx_pack.h"
 #include "nx_image.h"
-
-#define BLOCK (2ull << 20)
+#include "nx_image_place.h"
 
 #ifndef DT_RELR
 #define DT_RELRSZ 35
@@ -38,43 +40,6 @@ static struct {
     Result rc;
     u32 step;
 } s;
-
-static u64 info(InfoType type)
-{
-    u64 v = 0;
-    svcGetInfo(&v, type, CUR_PROCESS_HANDLE, 0);
-    return v;
-}
-
-static bool in_region(u64 at, u64 size, InfoType base, InfoType length)
-{
-    const u64 b = info(base), l = info(length);
-    return at < b + l && b < at + size;
-}
-
-static u64 find_place(u64 from, u64 size)
-{
-    const u64 end = info(InfoType_AslrRegionAddress) + info(InfoType_AslrRegionSize);
-    u64 at = from;
-    while (at < end) {
-        MemoryInfo mi;
-        u32 page;
-        if (R_FAILED(svcQueryMemory(&mi, &page, at)))
-            return 0;
-        const u64 next = mi.addr + mi.size;
-        if (mi.type == MemType_Unmapped) {
-            for (u64 p = (at + 2 * BLOCK - 1) & ~(BLOCK - 1); p + size + BLOCK <= next && p + size <= end; p += 1ull << 30)
-                if (!in_region(p, size, InfoType_HeapRegionAddress, InfoType_HeapRegionSize) &&
-                    !in_region(p, size, InfoType_AliasRegionAddress, InfoType_AliasRegionSize) &&
-                    !in_region(p, size, InfoType_StackRegionAddress, InfoType_StackRegionSize))
-                    return p;
-        }
-        if (next <= at)
-            return 0;
-        at = next;
-    }
-    return 0;
-}
 
 static void move_pointers(u8 *image, u64 delta)
 {
@@ -108,6 +73,8 @@ static bool other_relocations(void)
     return false;
 }
 
+u32 nx_image_unpack_ms, nx_image_packed_kb;
+
 u64 nx_image_move(void *ctx, Handle main_thread, LoaderReturnFn back)
 {
     (void)main_thread;
@@ -115,6 +82,11 @@ u64 nx_image_move(void *ctx, Handle main_thread, LoaderReturnFn back)
     const u64 size = ((u64)&__bss_end__ - base + 0xFFF) & ~0xFFFull;
     if (!ctx)
         return 0;                       /* not from hbloader */
+    for (const ConfigEntry *e = ctx; e->Key != EntryType_EndOfList; e++)
+        if (e->Key == NX_PACK_KEY) {
+            nx_image_unpack_ms = (u32)e->Value[0];
+            nx_image_packed_kb = (u32)(e->Value[1] >> 10);
+        }
 #ifdef DESNX_NO_IMAGE_COPY
     return 0;                           /* DESNX_PGO=gen: twice its 400 MB leave the game too little (2026-12-23) */
 #endif

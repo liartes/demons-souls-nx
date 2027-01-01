@@ -31,7 +31,7 @@ static float vm_readf(uint32_t ea)
     return f;
 }
 
-static uint32_t level_pgd()
+uint32_t nx_level_pgd()   /* (also nx_des_cheats.cpp) */
 {
     const uint32_t man = vm_read32(DES_AT(kChrMan)), base = vm_read32(DES_AT(0x019AD7BCu));
     uint32_t slot_p = 0, gm = 0, pgd = 0;
@@ -46,7 +46,7 @@ static uint32_t level_pgd()
     return pgd;
 }
 
-static uint32_t call_game(ppu_context* ctx, void (*fn)(ppu_context*), const uint32_t* a, int na)
+uint32_t nx_call_game(ppu_context* ctx, void (*fn)(ppu_context*), const uint32_t* a, int na)
 {
     uint64_t g[32]; double f[32]; uint8_t v[32][16];
     memcpy(g, ctx->gpr, sizeof g); memcpy(f, ctx->fpr, sizeof f); memcpy(v, ctx->vr, sizeof v);
@@ -71,7 +71,7 @@ static uint32_t call_addr(ppu_context* ctx, uint32_t code, const uint32_t* a, in
 {
     const uint64_t ctr = ctx->ctr;
     ctx->ctr = code;
-    const uint32_t r3 = call_game(ctx, ps3_indirect_call, a, na);
+    const uint32_t r3 = nx_call_game(ctx, ps3_indirect_call, a, na);
     ctx->ctr = ctr;
     return r3;
 }
@@ -115,7 +115,7 @@ static bool tour_tick(ppu_context* ctx)
         fprintf(stderr, "[tour] %d steps, %d frames each\n", n, hold);
     }
     if (at >= n) return n > 0;
-    if (!level_pgd()) {   /* loading, dead or in a cutscene */
+    if (!nx_level_pgd()) {   /* loading, dead or in a cutscene */
         ready = 0;
         if (loading) gone = 1;
         if (++waited == 2700 || waited == 3300) {
@@ -176,8 +176,11 @@ static bool tour_tick(ppu_context* ctx)
 #endif
 
 /* Once a frame on the main thread (des_menu_tick). */
+void nx_cheats_tick(ppu_context* ctx);   /* nx_des_cheats.cpp */
+
 extern "C" void desnx_area_tick(ppu_context* ctx)
 {
+    nx_cheats_tick(ctx);
 #ifdef DESNX_TOUR
     if (tour_tick(ctx)) return;
 #endif
@@ -189,7 +192,7 @@ extern "C" void desnx_area_tick(ppu_context* ctx)
         if (n < 3) point = w == 1 ? -1 : b == 0 ? 999 : 998 - b;
     }
     if (!state) return;
-    frames = level_pgd() ? frames + 1 : 0;
+    frames = nx_level_pgd() ? frames + 1 : 0;
     if (frames < 90) return;
     state = 0;
     fprintf(stderr, "[area] DES_AREA: loading m%02d_%02d, arriving at point %d\n", w, b, point);

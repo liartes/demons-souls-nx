@@ -10,7 +10,7 @@ your computer (.gitignore leaves work/ out, tools/check_repo.py refuses it). Nee
   ppu       third_party/ps3recomp/tools/ppu_lifter.py         work/recomp, with Soulbrandt's hooks at this disc's addresses
   patches   apply_boot_patches.py, then this port's own       heap_patch, ring_wake_patch, thread_patch, native_patch
   spu       third_party/soulbrandt/scripts/build_spu.py       work/spu: 12 images and 2 jobs, each checked by its fingerprint
-            tools/spu_fx_share_patch.py
+            tools/spu_fx_share_patch.py, tools/spu_cut_patch.py
 """
 import argparse, hashlib, importlib.util, json, os, pathlib, shutil, subprocess, sys, time
 
@@ -69,7 +69,8 @@ def main():
         run(p, ROOT / "tools" / (p + ".py"), w / "recomp")
     spu = ("--elf-dir", w / "spu_images", "--job-dir", w / "spu_jobs", "--ps3recomp", PS3, "--out-dir", w / "spu")
     run("spu", SB / "scripts" / "build_spu.py", "--eboot", eboot, *spu, "-j", a.j)
-    run("spu_fx_share_patch", ROOT / "tools" / "spu_fx_share_patch.py", w / "spu")
+    for p in ("spu_fx_share_patch", "spu_cut_patch"):
+        run(p, ROOT / "tools" / (p + ".py"), w / "spu")
     print("%d PPU chunks, %d SPU images and jobs in %s" % (len(list((w / "recomp").glob("ppu_recomp_*.cpp"))),
                                                           len(list((w / "spu").glob("*/spu_recomp.c"))), w))
 

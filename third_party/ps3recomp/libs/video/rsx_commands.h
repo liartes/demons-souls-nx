@@ -432,6 +432,35 @@ extern u32 g_rsx_range_join;
 void rsx_process_index_ranges(rsx_state* state, const u8* src, u32 count);
 void rsx_process_index_ranges_from(rsx_state* state, u32 head, const u8* src, u32 count);
 
+/* Commands of our own in the title's command list. Native code that writes the list for an SPU program can put one packet
+ * where the title's code puts many: a header RSX_COMPACT | kind << 8 | words, no NV47xx header, then `words` big-endian
+ * words. They stay in the list, so their order with everything else is the title's. rsx_compact_run leaves the state and
+ * the backend's calls as the packets it stands for; rsx_compact_expand gives those as (method, word) pairs, for a capture
+ * and for the test. RSX_COMPACT_ON (live, default 15): bit 0 programs, bit 1 draws, bit 2 pixel constants, bit 3 vertex
+ * constants; read by who writes the list.
+ *   RSX_COMPACT_VP    {number, load slot, start}: 0x1E9C and the vertex program's words at 0x0B80. The number is
+ *                     rsx_compact_program's, a copy of the program that no longer changes.
+ *   RSX_COMPACT_DRAW  {formats << 16 | offsets (a bit an attribute), the formats, the offsets, the index array's address,
+ *                     its DMA word, the primitive, the first range's indices (0: none), all the indices}: 0x1740 + 4i,
+ *                     0x1680 + 4i, 0x181C, 0x1808, the ranges at 0x1824 and 0x1808's 0.
+ *   RSX_COMPACT_FPK   {offset in local memory, its four words}, one after another: constants patched in a fragment program,
+ *                     each the 2D engine's five packets (0x6188, 0x630C, 0x6300, 0xA304, 0xA400: subchannels 3 and 5).
+ *                     Run by cellGcmSys.c, which has the 2D engine.
+ *   RSX_COMPACT_VC    {first, the constants' words}: vertex constants, 0x1EFC and eight at a time. Run by
+ *                     rsx_compact_constants. */
+#define RSX_COMPACT        0xFEAC0000u
+#define RSX_IS_COMPACT(w)  (((w) & 0xFFFF0000u) == RSX_COMPACT)
+#define RSX_COMPACT_VP     1u
+#define RSX_COMPACT_DRAW   2u
+#define RSX_COMPACT_FPK    3u
+#define RSX_COMPACT_VC     4u
+#define RSX_COMPACT_WORDS  160u  /* the most in one packet (the header's count has 8 bits) */
+void rsx_compact_constants(rsx_state* state, const u8* p, u32 words);
+void rsx_compact_expand_more(u32 kind, const u8* p, u32 words, void (*f)(void* u, u32 method, u32 data), void* u);
+u32 rsx_compact_program(u32 ea, const u8* src, u32 size);   /* its number, 0 when there is no room: send the words */
+void rsx_compact_run(rsx_state* state, u32 kind, const u8* p, u32 words);
+void rsx_compact_expand(u32 kind, const u8* p, u32 words, void (*f)(void* u, u32 method, u32 data), void* u);
+
 /* Process a command buffer segment.
  * buf:  pointer to command buffer data (host memory)
  * size: size in bytes

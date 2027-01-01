@@ -215,7 +215,8 @@ NATIVE(00080068)
     NAT_DONE();
 }
 
-/* func_00083A90 (S, h, p): the scattering fog's eight vectors (p +0x24, +0x26), all of them when one differs. 0: left. */
+/* func_00083A90 (S, h, p): the scattering fog's eight vectors (p +0x24, +0x26), all of them when one differs, for the vertex
+ * program and the fragment program. 0: left. */
 static inline int nat_set_fog(uint32_t toc, uint32_t S, uint32_t h, uint32_t p)
 {
     const uint32_t i = (uint32_t)(int32_t)(int16_t)g16(p + 0x24u);
@@ -237,9 +238,13 @@ static inline int nat_set_fog(uint32_t toc, uint32_t S, uint32_t h, uint32_t p)
     int other = 0;
     for (uint32_t k = 0; k < 8u; k++) other |= nat_differs(gv(S + 0x70u + 16u * k), V[k]);
     if (other) {
-        nat_mark f = nat_mark_open(S, 0x11F0u);
-        for (uint32_t k = 0; k < 8u; k++) nat_mark_put(&f, 0x70u + 16u * k, 0x6C0u + 16u * k, V[k]);
-        nat_mark_end(&f);
+        /* (func_00082FB0: for both programs. The vertex one's were forgotten up to 0.1.1: every model kept the fog of the
+         * last record met for the first time, so a far sky was lost in the scenery's, issue 11) */
+        for (uint32_t block = 0x10u; block <= 0x11F0u; block += 0x11E0u) {
+            nat_mark f = nat_mark_open(S, block);
+            for (uint32_t k = 0; k < 8u; k++) nat_mark_put(&f, 0x70u + 16u * k, 0x6C0u + 16u * k, V[k]);
+            nat_mark_end(&f);
+        }
     }
     nat_set_end(&s, i);
     return 1;

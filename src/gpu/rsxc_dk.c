@@ -152,7 +152,7 @@ static int dk_cache_file(gpu_sc_stage stage, const char* src, size_t n, const ch
     char tag[512];
     gpu_spv_tag(layout, tag, sizeof tag);
     u64 h = 14695981039346656037ull;
-    static const char version[] = "dksh 3: spirv-cross glsl 460 flip-y, uam 1.1.0 level 3 with Dark Souls II's patches (1439: no DomCSE), mesa once past 20 KB;";
+    static const char version[] = "dksh 4: spirv-cross glsl 460 flip-y, uam 1.1.0 level 3 with Dark Souls II's patches (1439: no DomCSE; chained factors add up; no inverted SET_AND), mesa once past 20 KB;";
     h = dk_fnv(h, version, sizeof version - 1);
     {   /* the spv target's post-pass options (RSX_SPV_NOCONTRACT...): not in its tag, they change the program */
         const unsigned so = gpu_sc_spv_options();

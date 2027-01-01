@@ -20,6 +20,7 @@ gave back in CPU, GPU and RAM.
 - [Stutters](#stutters)
 - [RAM](#ram)
 - [What did not work](#what-did-not-work)
+- [Since the first release](#since-the-first-release)
 - [The critical path of a port](#the-critical-path-of-a-port)
 - [Limits, and where the figures come from](#limits-and-where-the-figures-come-from)
 
@@ -129,6 +130,7 @@ The mistakes behind these rules:
 | The native contact solver was right in every scene played. Out of 60,000 made-up calls, 2,195 velocities were wrong, in a rare branch. | Make up the cases that the game does not show, and check that every branch is reached. |
 | A fountain and some debris flickered on the console, never in the emulator. A pass of the shader compiler (DomCSE, in uam) produced wrong code for the real GPU. | The emulator judges whether the code is right, the console judges everything else. The pass was found by bisection, then removed. |
 | A run without a freeze had in fact never entered the game. | "No error" is not enough: ask for proof that the game ran. |
+| A trial that had been taken out stayed in seven builds. Its source had gone back to an older date than the compiled file, so nothing was compiled again. It hid a gain of 2%. | Send the sources by their content, not their date, and compare two builds function by function before measuring: only the expected ones may differ. |
 
 ## What made it faster
 
@@ -273,6 +275,32 @@ show 4.4 to 5.0 W. The screen's brightness was not controlled.
 - **Memory prefetch** in the checksums and the indices. It is useful on the lists of characters, though.
 - **Drawing the shadows every other frame.** No gain, and a black flicker on the character.
 
+## Since the first release
+
+From 25 December to 1 January, for 0.1.1 and 0.1.2. Same console, same clocks, the frame cap lifted.
+
+| Change | Before → after | Measured |
+|---|---|---|
+| **The image chain first.** Four threads make an image one after the other: together 21.2 of its 21.7 ms. They now go before the others when the game is allowed 60 frames per second, as they already did at 30. | Frames/s 46.3 → 48.2 (+4%)<br>Phalanx 36.2 → 39.1 (+8%) | Palace and Phalanx, 31 Dec, both settings in turn in one run, 10 s each |
+| **Direct drawing commands.** The constants of the shaders travel in one packet instead of many register writes, and the drawing thread copies them without the emulated SPU transfers. | CPU 69.9 → 67.4 ms (−4%)<br>Frames/s 45.9 → 46.8 (+2%) | Palace, 31 Dec, two runs each |
+| **A new profile for six files only**, those with new functions that the old profile did not know. Three minutes to build the version that counts, instead of 38. | CPU 72.2 → 70.6 ms (−2%)<br>Frames/s 46.6 → 47.5 (+2%) | Palace, 1 Jan, two runs each, with the two effects below |
+| **Depth of field and distant characters back**, as in the original game. Paid with the gains above. | GPU about +1.5 ms<br>Frames/s 48.3 → 46.9 for the characters | Palace, 31 Dec. At 30 frames per second, no more late frames than without |
+| **A packed program.** A small loader unpacks it at the start, in 0.9 s. | 152 → 44 MB on the card<br>The same speed | Palace, 31 Dec, two runs each |
+
+**Two settings in one run.** Each start of the game has its own pace: 45.3 to 46.9 frames per second with nothing changed. Separate runs cannot
+see a gain of 1 or 2% through that. Changing the setting every 10 seconds, inside one run, can.
+
+**What did not work: removing the drawing thread.** The game's own thread often waits for it, so it was given the work. The frame rate fell
+from 45.3 to 38.9: the same functions took a third longer there, probably because the two large programs push each other out of the caches.
+
+**What players found**
+
+- **The picture was too bright.** uam, the shader compiler, replaced a factor instead of adding it when it merged two multiplications. The
+  brightness that the game measures came out squared, and the exposure stayed at its maximum.
+- **No sky in one area, and the wrong fog on some objects.** One of the fog's settings no longer reached the vertex programs.
+- **Only the first trophy was saved.** The PS3 lets a file take the name of another one, and the Switch refuses. The log of a play session
+  showed it, not a player.
+
 ## The critical path of a port
 
 This is not the order in which the work was done. It is the order we would follow if we started again, with one rule: **each step must make the
@@ -309,12 +337,12 @@ If only one step were to be remembered, it would be the third.
 
 ## Limits, and where the figures come from
 
-**Limits of 0.1.0**
+**Limits of 0.1.2**
 
-- Short drops remain when many breakable objects and many characters meet, as in the dragon's first pass.
+- Drops of a few seconds remain with large explosions and many particles, and when many breakable objects and characters meet.
 - Docked mode has not been tried.
-- The motion blur, the depth of field and the reverb are off by default. The first two can be turned back on in `settings.txt`.
-- What comes next: a new compilation profile that covers the busy scenes, and native versions of the particle programs.
+- The motion blur and the reverb are off by default. The first can be turned back on in `settings.txt`.
+- What comes next: native versions of the particle programs, and less work for the thread that prepares the drawing.
 
 **Method**
 

@@ -58,11 +58,14 @@ NATIVE_HOOKS = {
                                                   "0x6840=spu_hook_draw_6840", "0x7140=spu_hook_draw_7140",
                                                   "0x7D70=spu_hook_draw_7d70", "0x8CB8=spu_hook_draw_8cb8",
                                                   "0x5400=spu_hook_draw_5400", "0xCA40=spu_hook_draw_ca40",
-                                                  "0x6180=spu_hook_draw_6180"]),
+                                                  "0x6180=spu_hook_draw_6180", "0x129F0=spu_hook_dma_cut"]),
     # FX ClusterDraw (image 5): an animated value at a time (0x7440, spu_fx_hook.c). SPU_NATIVE_FX=0 turns it off.
     # The image after it has the same function (0x7A10) and its twin for a vector (0x7390).
-    "spu_0004_at_0178CC00": (0x24F8EA84D9063298, ["0x7440=spu_hook_fx_7440", "0x7B80=spu_hook_fx_7b80"]),
-    "spu_0005_at_0179CD00": (0xB1059005100BDA7F, ["0x7A10=spu_hook_fx_7a10", "0x7390=spu_hook_fx_7390"]),
+    # In images 2, 5 and 6, the library's transfers of any size, cut into commands (spu_dma_hook.c). SPU_NATIVE_CUT=0 turns it off.
+    "spu_0004_at_0178CC00": (0x24F8EA84D9063298, ["0x7440=spu_hook_fx_7440", "0x7B80=spu_hook_fx_7b80",
+                                                  "0x105C0=spu_hook_dma_cut", "0x10680=spu_hook_dma_cut_lsa"]),
+    "spu_0005_at_0179CD00": (0xB1059005100BDA7F, ["0x7A10=spu_hook_fx_7a10", "0x7390=spu_hook_fx_7390",
+                                                  "0x10678=spu_hook_dma_cut", "0x10738=spu_hook_dma_cut_lsa"]),
     # The audio mixer (cellSurMixer's task, image 12): the inverse FFT and
     # overlap-add that turns each channel's spectrum back into samples, eight
     # calls a round, 76 % of the mixer's time lifted (spu_ifft_hook.c).

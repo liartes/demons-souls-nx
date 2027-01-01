@@ -902,10 +902,13 @@ ConstantFolding::tryCollapseChainedMULs(Instruction *mul2,
             mul2->def(0).replace(mul1->getDef(0), false);
             mul1->saturate = mul2->saturate;
          } else
-         if (prog->getTarget()->isPostMultiplySupported(OP_MUL, f, e)) {
+         // (desnx: mul1 may already carry a factor from an imm before it, as in ((x / 2) * c) / 8: the two add up. Overwriting it
+         // squared the luminance Demon's Souls adapts its exposure to, issue 11)
+         if (prog->getTarget()->isPostMultiplySupported(OP_MUL, f, e) &&
+             mul1->postFactor + e >= -3 && mul1->postFactor + e <= 3) {
             // c = mul a, b
             // d = mul c, imm   -> d = mul_x_imm a, b
-            mul1->postFactor = e;
+            mul1->postFactor += e;
             mul2->def(0).replace(mul1->getDef(0), false);
             if (f < 0)
                mul1->src(0).mod *= Modifier(NV50_IR_MOD_NEG);
@@ -928,8 +931,9 @@ ConstantFolding::tryCollapseChainedMULs(Instruction *mul2,
       if (insn->op == OP_MUL && insn->dType == TYPE_F32)
          if (!insn->src(s2).mod && !insn->src(t2).getImmediate(imm1))
             mul2 = insn;
-      if (mul2 && prog->getTarget()->isPostMultiplySupported(OP_MUL, f, e)) {
-         mul2->postFactor = e;
+      if (mul2 && prog->getTarget()->isPostMultiplySupported(OP_MUL, f, e) &&
+          mul2->postFactor + e >= -3 && mul2->postFactor + e <= 3) {
+         mul2->postFactor += e;
          mul2->setSrc(s2, mul1->src(t));
          if (f < 0)
             mul2->src(s2).mod *= Modifier(NV50_IR_MOD_NEG);
@@ -1337,6 +1341,10 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
          assert(!isFloatType(si->dType));
          ccZ = reverseCondCode(ccZ);
       }
+      // (desnx, from the Dark Souls II port's uam patch 10, first found in wwe2k14-nx: a SET_AND / SET_OR / SET_XOR folds only when
+      // the test keeps its result (bool > 0, bool != 0): inverting its condition alone is not its inverse, !(a && p) is !a || !p)
+      if (si->op != OP_SET && ccZ != CC_GT && ccZ != CC_NE)
+         return false;
       switch (ccZ) {
       case CC_LT: cc = CC_FL; break; // bool < 0 -- this is never true
       case CC_GE: cc = CC_TR; break; // bool >= 0 -- this is always true

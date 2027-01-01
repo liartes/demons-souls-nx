@@ -61,7 +61,7 @@ extern "C" {
     X(spu_rdch) X(spu_wrch) X(spu_rchcnt) X(spu_stop) X(spu_halt)                \
     X(spu_indirect_branch) X(spu_drain_call) X(spu_begin_image)                  \
     X(spu_register_function) X(spu_workload_register_img) X(spu_ls_watch_slow)   \
-    X(spu_hook_ring_fetch) X(spu_hook_put_wait) X(spu_hook_get_wait) X(spu_hook_inflate_ls)           \
+    X(spu_hook_ring_fetch) X(spu_hook_put_wait) X(spu_hook_get_wait) X(spu_hook_inflate_ls) X(spu_hook_dma_cut) X(spu_hook_dma_cut_lsa) \
     X(spu_hook_ring_post) X(spu_hook_state_diff)                                 \
     X(spu_registering_image) X(spu_bi_switch_verify) X(spu_hook_entry_scan)    \
     X(spu_hook_synth_fill) X(spu_hook_synth_gain) X(spu_hook_synth_pan) X(spu_hook_synth_voice) X(spu_hook_synth_env1) X(spu_hook_synth_env2) \

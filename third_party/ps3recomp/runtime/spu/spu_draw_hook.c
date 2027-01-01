@@ -1114,6 +1114,122 @@ L7F80:;
 }
 
 
+/* ---- our own commands in the list (RSX_COMPACT, rsx_commands.h) ------------------------------------------------ */
+/* Of the Palace's 34,200 words an image, 15,550 were vertex programs, the same bytes from the same places each time, and of
+ * its 7,900 packets half said its 300 draws (2026-12-30). Not in the check mode: the lifted code writes the title's. */
+#define RSX_COMPACT 0xFEAC0000u
+#define RSX_COMPACT_VP 1u
+#define RSX_COMPACT_DRAW 2u    /* (3, 4: the constants, below) */
+extern uint32_t rsx_compact_program(uint32_t ea, const uint8_t* src, uint32_t size);
+static __thread int t_compact;                 /* 1 + what compact() gives, while the check below runs a step both ways */
+static int compact(void)
+{
+    static int on = 15;
+    PS3_KNOB(on, ps3_env_int("RSX_COMPACT_ON", 15));
+    if (__builtin_expect(t_compact != 0, 0)) return t_compact - 1;
+    return draw_mode() == 1 ? on : 0;
+}
+static uint32_t vp_keep(uint32_t ea, uint32_t size)
+{
+    extern uint8_t* vm_base;
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    if (!size || (ea & 15u) || ea + size < ea) return 0;
+    for (uint32_t pg = ea >> 16; pg <= (ea + size - 1u) >> 16; pg++)
+        if (!((g_vm_page_bitmap[pg >> 3] >> (pg & 7u)) & 1u)) return 0;
+    return rsx_compact_program(ea, vm_base + ea, size);
+}
+
+/* RSX_COMPACT_CHECK=1: the steps that can write our own commands run both ways, and what the renderer is told is compared:
+ * our packets given back as the title's (rsx_compact_expand). 0x1714, which tells it nothing, is left out, and the vertex
+ * arrays' words between two other commands are taken by register. The local store must be the same too, but for the
+ * commands and the program's bytes at arg[0x20], which only the step itself reads. what: 0 the vertex program and its
+ * constants, 1 the draw, 2 the fragment program, whose PUT of its patched constants is undone in between: what main
+ * memory holds there after the second run must be what the first one PUT. */
+extern void rsx_compact_expand(uint32_t kind, const uint8_t* p, uint32_t words, void (*f)(void*, uint32_t, uint32_t), void* u);
+typedef struct { uint32_t n, m[8192], d[8192], on, v[64]; } cmd_list;
+static void cmd_flush(cmd_list* l)
+{
+    for (uint32_t k = 0; k < 64u; k++)
+        if (l->v[k] != 0xDEAD1234u && l->n < 8192u) {
+            l->m[l->n] = 0x1680u + 4u * k; l->d[l->n++] = l->v[k];
+        }
+    for (uint32_t k = 0; k < 64u; k++) l->v[k] = 0xDEAD1234u;
+    l->on = 0;
+}
+#line 1157
+static void cmd_add(void* u, uint32_t m, uint32_t d)
+{
+    cmd_list* const l = u;
+    if (m == 0x1714u) return;
+    if (m >= 0x1680u && m < 0x1780u) { l->v[(m - 0x1680u) >> 2] = d; l->on = ~0u; return; }
+    if (l->on) cmd_flush(l);
+    if (l->n < 8192u) { l->m[l->n] = m; l->d[l->n++] = d; }
+}
+static void cmd_read(cmd_list* l, const uint8_t* ls, uint32_t c, uint32_t end)
+{
+    l->n = 0; l->on = ~0u; cmd_flush(l); l->n = 0;
+    while (c < end) {
+        const uint32_t w = be32(ls + c), n = (w & 0xFFFF0000u) == RSX_COMPACT ? w & 255u : (w >> 18) & 0x7FFu;
+        c += 4u;
+        if ((w & 0xFFFF0000u) == RSX_COMPACT) rsx_compact_expand((w >> 8) & 255u, ls + c, n, cmd_add, l);
+        else for (uint32_t i = 0; i < n; i++) cmd_add(l, (w & 0xFFFCu) + (w >> 30 ? 0u : 4u * i), be32(ls + c + 4u * i));
+        c += 4u * n;
+    }
+    cmd_flush(l);
+}
+static int compact_checking(void)
+{
+    static int on = 0;
+    PS3_KNOB(on, ps3_env_int("RSX_COMPACT_CHECK", 0));
+    return on && !t_compact;
+}
+static int compact_check(spu_context* ctx, uint32_t desc, uint32_t arg, int (*fn)(spu_context*, uint32_t, uint32_t), int what)
+{
+    static __thread uint8_t *before, *plain; static __thread cmd_list *a, *b;
+    static unsigned done[3], packed[3], bad;
+    if (t_undo.on || (what == 2 && !t_undo_buf && !(t_undo_buf = (uint8_t*)malloc(UNDO_BYTES)))) return fn(ctx, desc, arg);
+    if (!before) { before = malloc(SPU_LS_SIZE); plain = malloc(SPU_LS_SIZE); a = malloc(sizeof *a); b = malloc(sizeof *b); }
+    if (!before || !plain || !a || !b) return fn(ctx, desc, arg);
+    uint8_t* const ls = ctx->ls;
+    u128 regs[128];
+    const uint32_t c0 = cur_of(ls, desc), buf = lq(ls, arg + 0x20u).w[0] & LSM;
+    memcpy(before, ls, SPU_LS_SIZE); memcpy(regs, ctx->gpr, sizeof regs);
+    t_compact = 1;
+    if (what == 2) { t_undo.n = 0; t_undo.used = 0; t_undo.lost = 0; t_undo.on = 1; }
+    const int r0 = fn(ctx, desc, arg);
+    if (what == 2) {
+        t_undo.on = 0;
+        if (t_undo.lost) { static unsigned n; if (!n++) fprintf(stderr, "[compact] 2: a PUT not kept, not checked\n"); t_compact = 0; return r0; }
+        undo_puts();
+    }
+    const uint32_t c1 = cur_of(ls, desc);
+    memcpy(plain, ls, SPU_LS_SIZE);
+    memcpy(ls, before, SPU_LS_SIZE); memcpy(ctx->gpr, regs, sizeof regs);
+    t_compact = 1 + 15;
+    const int r1 = fn(ctx, desc, arg);
+    const uint32_t c2 = cur_of(ls, desc);
+    t_compact = 0;
+    if (!r0 || !r1) { if (r0 != r1) fprintf(stderr, "[compact] %d: one way refused (%d %d)\n", what, r0, r1); return r1; }
+    cmd_read(a, plain, c0, c1); cmd_read(b, ls, c0, c2);
+    uint32_t k = 0, z = 0;
+    while (k < a->n && k < b->n && a->m[k] == b->m[k] && a->d[k] == b->d[k]) k++;
+    const uint32_t top = c1 > c2 ? c1 : c2;
+    for (uint32_t i = 0; i < SPU_LS_SIZE && !z; i += 4u) {
+        if ((i >= c0 && i < top) || i == ((desc + 8u) & ~3u) || (i >= buf && i < buf + 0x2400u)) continue;
+        if (memcmp(ls + i, plain + i, 4)) z = i;
+    }
+    for (int i = 0; what == 2 && i < t_undo.n && !z; i++)
+        if (memcmp(vm_base + t_undo.ea[i], plain + buf, t_undo.size[i])) z = t_undo.ea[i];
+    done[what]++; packed[what] += c2 - c0 < c1 - c0;
+    if ((k != a->n || k != b->n || z) && ++bad <= 40u)
+        fprintf(stderr, "[compact] %d DIFFERS: word %u of %u/%u (%04X %08X, %04X %08X), local store %05X\n", what, k, a->n, b->n,
+                k < a->n ? a->m[k] : 0, k < a->n ? a->d[k] : 0, k < b->n ? b->m[k] : 0, k < b->n ? b->d[k] : 0, z);
+    if ((done[what] & 0x3FFFu) == 0x800u)
+        fprintf(stderr, "[compact] checked %d: %u, %u of them packed, %u differ\n", what, done[what], packed[what], bad);
+    return 1;
+}
+
+#line 1117
 /* ---- step 6: 0x8CB8, the vertex program and its constants ----------------------------------------------------- */
 /* The program (A+1152: count of quadwords in the low half of word 0, the start in its top half, the main-memory
  * address in word 2, a tail's address in word 3 and its size at A+1168) when it differs from its shadow at B+2864:
@@ -1124,6 +1240,13 @@ L7F80:;
 static void vp_const_run(uint8_t* ls, uint32_t desc, uint32_t src, uint32_t idx, uint32_t n)
 {
     const uint32_t words = 4u * n, chunks = words >> 5, rem = words & 31u;
+    if (n > 8u && n <= 32u && (compact() & 8)) {       /* one packet of our own; up to 8, the title's is as short */
+        wr_t w = wr_open(ls, desc);
+        wr(&w, RSX_COMPACT | 4u << 8 | (1u + words)); wr(&w, idx);
+        wr_words(&w, src, words);
+        wr_close(&w);
+        return;
+    }
     for (uint32_t c = 0; c < chunks; c++) {
         wr_t w = wr_open(ls, desc);
         wr(&w, 0x841EFCu); wr(&w, idx);
@@ -1138,6 +1261,7 @@ static void vp_const_run(uint8_t* ls, uint32_t desc, uint32_t src, uint32_t idx,
         wr_close(&w);
     }
 }
+#line 1141
 /* 32 constants at n against their shadow at s (512 bytes each, apart and whole in the local store): bit 31 - i of the
  * result for each that differs, which is then copied. The others are left alone: they hold the same bytes. */
 #if defined(__aarch64__)
@@ -1164,10 +1288,9 @@ static inline uint32_t vp_const_lane(uint8_t* s, const uint8_t* n)
     return m;
 }
 #endif
-static int step_8cb8(spu_context* ctx)
+static int body_8cb8(spu_context* ctx, uint32_t desc, uint32_t arg)
 {
     uint8_t* const ls = ctx->ls;
-    const uint32_t desc = ctx->gpr[3]._u32[0], arg = ctx->gpr[4]._u32[0];
     const uint32_t A = lq(ls, arg + 0x40u).w[0], B = lq(ls, arg + 0x50u).w[0], buf = lq(ls, arg + 0x20u).w[0];
     if ((A & 15u) || (B & 15u) || (buf & 15u)) return 0;
     const dq p6 = lq(ls, A + 1152u), p65 = lq(ls, A + 1168u);
@@ -1179,10 +1302,11 @@ static int step_8cb8(spu_context* ctx)
         if (!room(ls, desc, need)) return 0;
     }
     gen_stq(ls, ctx->gpr[1]._u32[0] + 0x10u, ctx->gpr[0]);   /* the link, in the caller's frame, as 0x8CC4 */
-    uint32_t tail = buf;
+    uint32_t tail = buf, kept = 0;
     if (prog) {
         const uint32_t size = (p6.w[0] & 0xFFFFu) << 4;
-        dma(ctx, buf, p6.w[2], size, 0u, 0x40u);
+        if (compact() & 1) kept = vp_keep(p6.w[2], size);
+        if (!kept) dma(ctx, buf, p6.w[2], size, 0u, 0x40u);
         tail = buf + size;
         stq(ls, B + 2864u, p6);
         if (p65.w[0]) dma(ctx, tail, p6.w[3], (p65.w[0] + 15u) & ~15u, 1u, 0x40u);
@@ -1231,10 +1355,14 @@ static int step_8cb8(spu_context* ctx)
         }
     }
     if (prog) {
-        tag_wait(ctx, 1u);
+        if (!kept) tag_wait(ctx, 1u);
         const dq p = lq(ls, A + 1152u);
-        const uint32_t q = p.w[0] & 0xFFFFu, chunks = q >> 3, remw = (q & 7u) << 2, top = p.w[0] >> 16;
-        emit2(ls, desc, 0x81E9Cu, top, top);
+        const uint32_t q = kept ? 0u : p.w[0] & 0xFFFFu, chunks = q >> 3, remw = (q & 7u) << 2, top = p.w[0] >> 16;
+        if (kept) {
+            wr_t w = wr_open(ls, desc);
+            wr(&w, RSX_COMPACT | RSX_COMPACT_VP << 8 | 3u); wr(&w, kept); wr(&w, top); wr(&w, top);
+            wr_close(&w);
+        } else emit2(ls, desc, 0x81E9Cu, top, top);
         uint32_t src = buf;
         for (uint32_t c = 0; c < chunks; c++) {
             wr_t w = wr_open(ls, desc);
@@ -1259,6 +1387,14 @@ static int step_8cb8(spu_context* ctx)
     return 1;
 }
 
+static int step_8cb8(spu_context* ctx)
+{
+    const uint32_t desc = ctx->gpr[3]._u32[0], arg = ctx->gpr[4]._u32[0];
+    if (compact_checking()) return compact_check(ctx, desc, arg, body_8cb8, 0);
+    return body_8cb8(ctx, desc, arg);
+}
+
+#line 1262
 /* ---- the tail: 0x6180, the fragment program ---------------------------------------------------------------- */
 /* The fragment program's state (A + 1184: address word, the program's patch list, its size) against its shadow at
  * B + 6992. When the program has constants to patch (P+0x10 word 2 entries, P+0x20 word 1 bytes), it is fetched
@@ -1266,10 +1402,31 @@ static int step_8cb8(spu_context* ctx)
  * patched in and written with methods 0x1D88-0x1D8C-0x1E9C-ish (0x6188, 0x630C, 0x6300 x2, 0xA304 x3, 0xA400 x4),
  * and the program put back (PUT, tag 2). Then 0x8E4/0x1FF4/0xB40+4k/0x1D60 when the state changed, and 0x8E4 again
  * (address | 1) when a constant was patched and the state did not change. */
-static int step_6180(spu_context* ctx)
+/* Whether every constant of the program's copy in main memory (n of them at ea, then n times {which of A's constants, where
+ * in the program}) is the one A holds already, seen there without a GET. Nine times in ten at the Palace and the Nexus
+ * (2026-12-31): the step GETs them all, finds nothing to patch, and PUTs back what it got. SPU_DIRECT_XFER (live, default
+ * 1). 0 when it cannot tell: the step then goes the program's way. Not in the check modes' plain runs. */
+static int fpk_same(const spu_context* ctx, uint32_t A, uint32_t ea, uint32_t n, uint32_t size)
+{
+    static int on = -1;
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    PS3_KNOB(on, ps3_env_int("SPU_DIRECT_XFER", 1));
+    if (!on || draw_mode() != 1 || t_compact == 1 || g_spu_ch_diag_gen != ps3_env_gen || g_spu_ch_diag) return 0;
+    if ((ea & 15u) || ea < 0x10000u || n > 1024u || n * 24u > size || ea + size < ea) return 0;
+    for (uint32_t pg = ea >> 16; pg <= (ea + size - 1u) >> 16; pg++)
+        if (!((g_vm_page_bitmap[pg >> 3] >> (pg & 7u)) & 1u)) return 0;
+    const uint8_t *m = vm_base + ea, *e = m + 16u * n;
+    for (uint32_t k = 0; k < n; k++, m += 16, e += 8) {
+        uint64_t a[2], b[2];
+        memcpy(a, m, 16);
+        memcpy(b, ctx->ls + (((be32(e) << 4) + A + 5328u) & (LSM & ~15u)), 16);
+        if ((a[0] ^ b[0]) | (a[1] ^ b[1])) return 0;
+    }
+    return 1;
+}
+static int body_6180(spu_context* ctx, uint32_t desc, uint32_t arg)
 {
     uint8_t* const ls = ctx->ls;
-    const uint32_t desc = ctx->gpr[3]._u32[0], arg = ctx->gpr[4]._u32[0];
     const uint32_t A = lq(ls, arg + 0x40u).w[0], B = lq(ls, arg + 0x50u).w[0], S = B + 6992u, P = A + 1184u;
     if ((S & 15u) || (P & 15u)) return 0;
     const dq q8 = lq(ls, P);
@@ -1279,9 +1436,10 @@ static int step_6180(spu_context* ctx)
     }
     const dq q14 = lq(ls, P + 0x20u), q12 = lq(ls, arg + 0x20u), q18 = lq(ls, P + 0x10u);
     const dq s0 = lq(ls, S), s1 = lq(ls, S + 0x10u);
-    const int big = (int32_t)q14.w[1] > 0;
+    int big = (int32_t)q14.w[1] > 0;
     const uint32_t n = q18.w[2];
     if (!room(ls, desc, 192u + (big ? n * 72u : 0u)) || (big && !n)) return 0;
+    if (big && fpk_same(ctx, A, q18.w[3], n, q14.w[1])) big = 0;
     if (big) { tag_wait(ctx, 4u); dma(ctx, q12.w[0], q18.w[3], q14.w[1], 0u, 0x40u); }
     const dq t = lq(ls, A + 10320u + 0xA0u);
     dq r20 = q8;
@@ -1290,6 +1448,8 @@ static int step_6180(spu_context* ctx)
     stq(ls, S, r20);
     const int changed = dq_ne(r20, s0) || dq_ne(q18, s1);
     int again = 0;
+    const int own = compact() & 4;     /* {RSX_COMPACT 3, up to 32 times (the offset, the four words)} */
+    uint32_t own_at = 0, own_n = 0;
     wr_t w = wr_open(ls, desc);
     if (big) {
         tag_wait(ctx, 1u);
@@ -1305,16 +1465,23 @@ static int step_6180(spu_context* ctx)
             if (dq_ne(lq(ls, dat), c)) {
                 stq(ls, dat, c);
                 const uint32_t r9 = r7.w[1] + r20.w[0];
+                if (own) {
+                    if (own_n == 32u) { sw(ls, own_at, RSX_COMPACT | 3u << 8 | 160u); own_n = 0; }
+                    if (!own_n++) { own_at = w.c; w.c += 4u; }
+                    wr(&w, r9);
+                } else {
                 wr(&w, 0x46188u); wr(&w, 0xFEED0000u);
                 wr(&w, 0x4630Cu); wr(&w, r9 & ~63u);
                 wr(&w, 0x86300u); wr(&w, 11u); wr(&w, 0x10001000u);
                 wr(&w, 0xCA304u); wr(&w, (r9 & 63u) >> 2); wr(&w, 0x10004u); wr(&w, 0x10004u);
                 wr(&w, 0x10A400u);
+                }
                 for (int i = 0; i < 4; i++) wr(&w, (c.w[i] << 16) | (c.w[i] >> 16));
                 again = !changed;
             }
             idx += 8u; dat += 16u;
         } while (--k != 0);
+        if (own_n) sw(ls, own_at, RSX_COMPACT | 3u << 8 | 5u * own_n);
         wr_close(&w);
         dma(ctx, q12.w[0], q18.w[3], q18.w[2] << 4, 2u, 0x20u);
         w = wr_open(ls, desc);
@@ -1335,6 +1502,14 @@ static int step_6180(spu_context* ctx)
     return 1;
 }
 
+static int step_6180(spu_context* ctx)
+{
+    const uint32_t desc = ctx->gpr[3]._u32[0], arg = ctx->gpr[4]._u32[0];
+    if (compact_checking()) return compact_check(ctx, desc, arg, body_6180, 2);
+    return body_6180(ctx, desc, arg);
+}
+
+#line 1338
 /* A step called from a generated caller (0x5400, 0xCA40): its native, or when it may not run (off, its precondition
  * not met) the lifted step, nested as a brsl would run it. */
 static int draw_sub(spu_context* ctx, int k, draw_step_fn fn, uint32_t entry)
@@ -1388,21 +1563,17 @@ static int sub_5400(spu_context* ctx) { return draw_sub(ctx, 7, step_5400, 0x540
  * writes both off. Then the index array (0x1714, 0x181C), the draw split in ranges (0x1824: 256 at most each, in
  * methods of 2047 words; 0x7FF00 a method) and the end (0x1808). Each word is written at cur as the lifted code
  * reads it at that point, so it is the same whatever the buffer overlaps. */
-static int step_ca40(spu_context* ctx)
+static int body_ca40(spu_context* ctx, uint32_t desc, uint32_t arg)
 {
     uint8_t* const ls = ctx->ls;
-    const u128 g0 = ctx->gpr[0], g1 = ctx->gpr[1], g80 = ctx->gpr[80], g81 = ctx->gpr[81], q3 = ctx->gpr[3], q4 = ctx->gpr[4];
-    const uint32_t desc = q3._u32[0], arg = q4._u32[0], sp = g1._u32[0];
-    gen_stq(ls, sp - 0x10u, g80);
-    gen_stq(ls, sp - 0x20u, g81);
-    gen_stq(ls, sp + 0x10u, g0);
-    gen_stq(ls, sp - 0x40u, g1);
-    ctx->gpr[80] = q4; ctx->gpr[81] = q3; ctx->gpr[0] = spu_link(0xCA70u); ctx->gpr[1] = spu_ai(g1, -64);
-    sub_5400(ctx);
     const uint32_t A = lq(ls, arg + 0x40u).w[0], B = lq(ls, arg + 0x50u).w[0];
     const dq K8 = lq(ls, 0x12FD0u), K34 = lq(ls, 0x12EE0u), K27 = lq(ls, 0x12FE0u), K28 = lq(ls, 0x12EA0u);
     const dq r7 = lq(ls, A + 0x480u), r4 = lq(ls, lq(ls, arg).w[0]), r35 = lq(ls, A + 0x470u);
     const uint32_t on = shufb(r7, r7, K8).w[0];
+    const int own = (compact() & 2) != 0 && r4.w[3] && r4.w[3] <= 0x7FF00u;
+    uint32_t fmt[16], off[16], mf = 0, mo = 0;     /* `own`: the attributes' words, for the one packet */
+#define FMT(n, v) do { if (own) { fmt[n] = (v); mf |= 1u << (n); } else emit1(ls, desc, 0x41740u + 4u * (n), (v)); } while (0)
+#define OFF(n, v) do { if (own) { off[n] = (v); mo |= 1u << (n); } else emit1(ls, desc, 0x41680u + 4u * (n), (v)); } while (0)
     uint32_t st = A + 10192u, sh = B + 7024u;
     for (uint32_t i = 0; i < 16; i += 2, st += 16u, sh += 32u) {
         const dq r6 = lq(ls, st), s0 = lq(ls, sh), s1 = lq(ls, sh + 0x10u);
@@ -1414,10 +1585,10 @@ static int step_ca40(spu_context* ctx)
             const dq x = shufb(t0, r6, K27);
             for (int k = 0; k < 4; k++) n0.w[k] = x.w[k] + (t0.w[k] & K28.w[k]) + (r6.w[k] & K28.w[k]);
             if (s0.w[0] != n0.w[0])
-                emit1(ls, desc, 0x41740u + 4u * i, ((n0.w[0] & 255u) << 8) | (((n0.w[0] >> 8) & 255u) << 4) | (r6.w[0] >> 24));
-            if (s0.w[1] != n0.w[1]) emit1(ls, desc, 0x41680u + 4u * i, n0.w[1] | (t0.w[2] << 31));
+                FMT(i, ((n0.w[0] & 255u) << 8) | (((n0.w[0] >> 8) & 255u) << 4) | (r6.w[0] >> 24));
+            if (s0.w[1] != n0.w[1]) OFF(i, n0.w[1] | (t0.w[2] << 31));
         } else {
-            if (s0.w[0]) { emit1(ls, desc, 0x41740u + 4u * i, 2u); emit1(ls, desc, 0x41680u + 4u * i, 0u); }
+            if (s0.w[0]) { FMT(i, 2u); OFF(i, 0u); }
             n0 = (dq){{0, 0, 0, 0}};
         }
         /* attribute i + 1 */
@@ -1425,10 +1596,10 @@ static int step_ca40(spu_context* ctx)
             const dq x = shufb(t1, r16, K27);
             for (int k = 0; k < 4; k++) n1.w[k] = x.w[k] + (t1.w[k] & K28.w[k]) + (r16.w[k] & K28.w[k]);
             if (s1.w[0] != n1.w[0])
-                emit1(ls, desc, 0x41744u + 4u * i, ((n1.w[0] & 255u) << 8) | (((n1.w[0] >> 8) & 255u) << 4) | (r16.w[0] >> 24));
-            if (s1.w[1] != n1.w[1]) emit1(ls, desc, 0x41684u + 4u * i, n1.w[1] | (t1.w[2] << 31));
+                FMT(i + 1u, ((n1.w[0] & 255u) << 8) | (((n1.w[0] >> 8) & 255u) << 4) | (r16.w[0] >> 24));
+            if (s1.w[1] != n1.w[1]) OFF(i + 1u, n1.w[1] | (t1.w[2] << 31));
         } else {
-            if (s1.w[0]) { emit1(ls, desc, 0x41744u + 4u * i, 2u); emit1(ls, desc, 0x41684u + 4u * i, 0u); }
+            if (s1.w[0]) { FMT(i + 1u, 2u); OFF(i + 1u, 0u); }
             n1 = (dq){{0, 0, 0, 0}};
         }
         stq(ls, sh, n0);
@@ -1441,6 +1612,20 @@ static int step_ca40(spu_context* ctx)
     const uint32_t s = shufb(K40, K40, x41).w[0] & 15u;
     const uint32_t r55 = ((r4.w[2] << s) + r35.w[0]) & 0x3FFFFFFFu;
     const uint32_t r49 = (r35.w[2] & 255u) | (b << 4), r36 = r4.w[1] & 255u;
+#undef FMT
+#undef OFF
+    if (own) {
+        const uint32_t to = ((r55 + 127u) & ~127u) - r55, all = r4.w[3];
+        const uint32_t half = b ? to >> 1 : to >> 2, head = half && all > half ? half : 0u;
+        wr_t w = wr_open(ls, desc);
+        wr(&w, RSX_COMPACT | RSX_COMPACT_DRAW << 8 | (6u + (uint32_t)__builtin_popcount(mf) + (uint32_t)__builtin_popcount(mo)));
+        wr(&w, mf << 16 | mo);
+        for (uint32_t m = mf; m; m &= m - 1u) wr(&w, fmt[__builtin_ctz(m)]);
+        for (uint32_t m = mo; m; m &= m - 1u) wr(&w, off[__builtin_ctz(m)]);
+        wr(&w, r55); wr(&w, r49); wr(&w, r36); wr(&w, head); wr(&w, all);
+        wr_close(&w);
+        return 1;
+    }
     uint32_t c = cur_of(ls, desc);
     sw(ls, c, 0x41714u);
     sw(ls, cur_of(ls, desc) + 4u, 0u);
@@ -1476,10 +1661,26 @@ static int step_ca40(spu_context* ctx)
     sw(ls, p, 0x41808u);
     sw(ls, cur_of(ls, desc) + 4u, 0u);
     c = cur_of(ls, desc); cur_set(ls, desc, c + 8u);
+    return 1;
+}
+static int step_ca40(spu_context* ctx)
+{
+    uint8_t* const ls = ctx->ls;
+    const u128 g0 = ctx->gpr[0], g1 = ctx->gpr[1], g80 = ctx->gpr[80], g81 = ctx->gpr[81], q3 = ctx->gpr[3], q4 = ctx->gpr[4];
+    const uint32_t desc = q3._u32[0], arg = q4._u32[0], sp = g1._u32[0];
+    gen_stq(ls, sp - 0x10u, g80);
+    gen_stq(ls, sp - 0x20u, g81);
+    gen_stq(ls, sp + 0x10u, g0);
+    gen_stq(ls, sp - 0x40u, g1);
+    ctx->gpr[80] = q4; ctx->gpr[81] = q3; ctx->gpr[0] = spu_link(0xCA70u); ctx->gpr[1] = spu_ai(g1, -64);
+    sub_5400(ctx);
+    if (compact_checking()) compact_check(ctx, desc, arg, body_ca40, 1);
+    else body_ca40(ctx, desc, arg);
     ctx->gpr[0] = g0; ctx->gpr[1] = g1; ctx->gpr[80] = g80; ctx->gpr[81] = g81;
     return 1;
 }
 
+#line 1483
 int spu_hook_draw_7d70(spu_context* ctx) { return draw_hook(ctx, 5, step_7d70, 0x7D70u); }
 int spu_hook_draw_8cb8(spu_context* ctx) { return draw_hook(ctx, 6, step_8cb8, 0x8CB8u); }
 int spu_hook_draw_5400(spu_context* ctx) { return draw_hook(ctx, 7, step_5400, 0x5400u); }

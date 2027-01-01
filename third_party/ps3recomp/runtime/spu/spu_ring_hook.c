@@ -260,13 +260,45 @@ RING_INLINE void ring_fetch_regs(spu_context* ctx, const ring_fetched* f)
     r[3] = spu_rotqbyi(r70, 8);
 }
 
+/* A GET as a copy (SPU_DIRECT_XFER, live, default 1): guest memory and local store are both here, and the transfer is
+ * done when it is asked. `tags`: the context's completed tags when nothing wants to see its transfers and tag 0 is not
+ * stalled (spu_xfer_direct, spu_channels.c, asked once a run of commands), else NULL. The latches are the caller's.
+ * 0: not done (a page that is not there, local store's end, tag events on): the transfer goes the usual way. */
+extern uint32_t* spu_xfer_direct(spu_context* ctx);
+static uint32_t* ring_direct(spu_context* ctx)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("SPU_DIRECT_XFER", 1));
+    return on ? spu_xfer_direct(ctx) : NULL;
+}
+RING_INLINE int ring_get_direct(spu_context* ctx, uint32_t* tags, uint32_t lsa, uint32_t ea, uint32_t size)
+{
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    const uint32_t page = ea >> 16;
+    if (__builtin_expect(!tags || (ctx->event_mask & 1u) || !page || (ea + size - 1u) >> 16 != page || lsa + size > SPU_LS_SIZE ||
+                         !((g_vm_page_bitmap[page >> 3] >> (page & 7u)) & 1u), 0)) return 0;
+    uint8_t* d = ctx->ls + lsa;
+    const uint8_t* s = vm_base + ea;
+#if defined(__aarch64__)
+    if (size == 128u) {
+        vst1q_u8_x4(d, vld1q_u8_x4(s));
+        vst1q_u8_x4(d + 64, vld1q_u8_x4(s + 64));
+    } else
+#endif
+    for (uint32_t i = 0; i < size; i += 16u) memcpy(d + i, s + i, 16);
+    *tags |= 1u;
+    ctx->mfc_tag_status = *tags & ctx->mfc_tag_mask;
+    return 1;
+}
+
+#line 263
 /* The fetch step without its register writes: 1 when it took a command (f
  * then has what ring_fetch_regs works them out from), 0 runs the lifted code.
  * `lazy` (ring_lazy, inside a run of commands): a skipped GET's tag wait is
  * not made, as the tag status it reads cannot have changed since the last
  * one (see ring_lazy). `pend`: the caller's deferred PUT, which goes out
  * before the empty ring's wait, or NULL. */
-RING_INLINE int ring_fetch_take(spu_context* ctx, ring_fetched* f, int lazy, ring_put_pend* pend)
+RING_INLINE int ring_fetch_take(spu_context* ctx, ring_fetched* f, int lazy, ring_put_pend* pend, uint32_t* tags)
 {
     if (!native_ring_on() || !vm_base) return 0;
     /* The channel latches below are written in place, as spu_wrch_latch
@@ -330,6 +362,7 @@ RING_INLINE int ring_fetch_take(spu_context* ctx, ring_fetched* f, int lazy, rin
         ctx->mfc_tag_mask = 1;
         if (skip && lazy && !(ctx->event_mask & 1u)) {
             /* the tag wait alone, which reads what the last one read */
+        } else if (lazy && !skip && ring_get_direct(ctx, tags, lsa, blk, 128u)) {
         } else if (ring_xfer_wait_on()) {
             spu_wrch_xfer_wait(ctx, skip ? 0u : 64u, 2);   /* the GET, then wait for all of tag 0 */
         } else {
@@ -370,11 +403,12 @@ RING_INLINE int ring_fetch_take(spu_context* ctx, ring_fetched* f, int lazy, rin
     return 1;
 }
 
+#line 373
 /* The fetch step: 1 when it took a command, 0 runs the lifted code. */
 RING_INLINE int ring_fetch(spu_context* ctx, ring_put_pend* pend)
 {
     ring_fetched f;
-    if (!ring_fetch_take(ctx, &f, 0, pend)) return 0;
+    if (!ring_fetch_take(ctx, &f, 0, pend, NULL)) return 0;
     ring_fetch_regs(ctx, &f);
     return 1;
 }
@@ -952,8 +986,30 @@ typedef struct loop_plan {
     int ntgt;
     int get;                     /* a GET through 0xC4D8 */
     uint32_t get_lsa, get_eah, get_eal, get_size, get_link;
+    uint32_t adv;                /* 19, 21: the bytes of the ring after the command, which get goes past */
+    int more;                    /* one of SPU_RING_MORE's */
 } loop_plan;
 
+/* SPU_RING_MORE (live, default 1): ring_lazy runs these too; each one ended its run and went through the lifted code, 31
+ * in 100 of the ring's commands at the Nexus (2026-12-31):
+ *   19, 21  shader constants, inline in the ring after the command: a GET of word 0 >> 8 bytes at get, to constant word 1
+ *           of the state's vertex (+1232) or pixel (+5328) constants, then get goes past them and the state is PUT again;
+ *           19 also sets the vertex constants' dirty quadword;
+ *   14, 15  a colour surface (word 1) from the address in word 2, the depth surface (at +64) from the one in word 1: 16
+ *           bytes; after the first colour surface or the depth one, the viewport (+80) and the clip (+96) are the whole of
+ *           the first colour surface, or of the depth one when there is none (0x5148, 0x5248 and the end of 0x4BC4);
+ *   9       the viewport, inline in the ring: 16 bytes;
+ *   16      the clip, from the four halfwords of words 1 and 2.
+ * (20, word 1 to +12592, stays with the lifted code: never seen, so never checked.)
+ * 9 and 14 to 16 set the dirty quadword at +0x30. SPU_NATIVE_LOOP=2 checks them as the others. */
+static int ring_more(void)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("SPU_RING_MORE", 1));
+    return on != 0;
+}
+
+#line 957
 /* The arguments 10, 11, 13, 17 and 18 pass 0xC4D8: r3 = the LSA, r4 = the EA
  * (words 0-1), r5 = the size; lifted, 0x4AA0 and 0x4AF0. */
 RING_INLINE void loop_get_args(const uint8_t* ls, unsigned cmd, loop_plan* p)
@@ -997,7 +1053,33 @@ RING_INLINE int loop_plan_cmd(const uint8_t* ls, unsigned cmd, loop_plan* p)
     const uint32_t state = lsq(ls, RING_STATE_PTR_LS)._u32[0];
     p->cmd = cmd;
     p->get = 0;
+    p->adv = 0;
+    p->more = 0;
     switch (cmd) {
+    case 19: case 21: {
+        const uint32_t size = c._u32[0] >> 8;
+        if (size - 16u > 16384u - 16u || (size & 15u)) return 0;
+        p->get = 1; p->more = 1; p->adv = size; p->get_size = size; p->get_link = cmd == 19u ? 0x4E98u : 0x4F34u;
+        p->get_lsa = 16u * w1 + (cmd == 19u ? 1232u : 5328u) + state;
+        p->get_eah = 0; p->get_eal = be32_at(ls + RING_STATE_LS);
+        p->ntgt = 0; p->steps = 9;
+        if (cmd == 19u) p->tgt[p->ntgt++] = lsq(ls, RING_DIRTY_PTR_LS)._u32[0] + 0x40u;
+        break;
+    }
+    case 9: case 14: case 15:
+        if (state & 15u) return 0;
+        p->get = 1; p->more = 1; p->get_size = 16; p->get_eah = 0;
+        if (cmd == 9u) { p->adv = 16; p->get_link = 0x4A60u; p->get_lsa = state + 80u; p->get_eal = be32_at(ls + RING_STATE_LS); }
+        else if (cmd == 14u) { p->get_link = 0x4BECu; p->get_lsa = 16u * w1 + state; p->get_eal = w2; }
+        else { p->get_link = 0x4D20u; p->get_lsa = state + 64u; p->get_eal = w1; }
+        p->tgt[0] = lsq(ls, RING_DIRTY_PTR_LS)._u32[0] + 0x30u; p->tgt[1] = state + 80u; p->tgt[2] = state + 96u;
+        p->ntgt = 3; p->steps = 8;
+        break;
+    case 16:
+        p->more = 1;
+        p->tgt[0] = state + 96u; p->tgt[1] = state + 108u; p->tgt[2] = lsq(ls, RING_DIRTY_PTR_LS)._u32[0] + 0x30u;
+        p->ntgt = 3; p->steps = 3;
+        break;
     case 7:
         p->tgt[0] = 4u * w1 + state + 10320u;
         p->tgt[1] = lsq(ls, RING_DIRTY_PTR_LS)._u32[0];
@@ -1028,6 +1110,7 @@ RING_INLINE int loop_plan_cmd(const uint8_t* ls, unsigned cmd, loop_plan* p)
     return 1;
 }
 
+#line 1031
 /* A shufb by a cwd / cwx mask stored back where its quadword came from
  * changes one word: the value's preferred word lands on the word the
  * address names and the other twelve bytes are stored as they were. So it
@@ -1234,10 +1317,10 @@ static int ring_yield2(void)
 
 /* The checks that depend on the command itself: one of the commands above,
  * its stores and its GET clear of the ring's quadwords and the frame at sp. */
-RING_INLINE int loop_cmd_ok(const uint8_t* ls, loop_plan* p, uint32_t sp, int v2)
+RING_INLINE int loop_cmd_ok(const uint8_t* ls, loop_plan* p, uint32_t sp, int v2, int more)
 {
     if (!loop_plan_cmd(ls, ls[RING_CMD_LS + 3], p)) return 0;
-    if (p->cmd != 7u && p->cmd != 8u && !v2) return 0;
+    if ((p->cmd != 7u && p->cmd != 8u && !v2) || (p->more && !more)) return 0;
     for (int i = 0; i < p->ntgt; i++)
         if (!loop_target_ok(p->tgt[i], sp)) return 0;
     if (p->get) {
@@ -1253,12 +1336,12 @@ RING_INLINE int loop_cmd_ok(const uint8_t* ls, loop_plan* p, uint32_t sp, int v2
 
 /* The command at 0x13560 (fetched, the lifted code about to go on at 0x4730)
  * can run here: one of the commands above, and every check. */
-RING_INLINE int loop_case_ok(const spu_context* ctx, loop_plan* p)
+RING_INLINE int loop_case_ok(const spu_context* ctx, loop_plan* p, int more)
 {
     const uint8_t* ls = ctx->ls;
     const u128* r = ctx->gpr;
     const uint32_t sp = r[1]._u32[0];
-    if (!loop_cmd_ok(ls, p, sp, native_loop_v2())) return 0;
+    if (!loop_cmd_ok(ls, p, sp, native_loop_v2(), more)) return 0;
     if ((r[83]._u32[0] & 255u) != 0) return 0;
     /* put_wait's case: r3 = the state's EA, r4 = 0x13400, r5 = 16. */
     if ((r[3]._u32[1] & 15u) || r[4]._u32[0] != RING_STATE_LS || r[5]._u32[0] != 16u) return 0;
@@ -1270,6 +1353,53 @@ RING_INLINE int loop_case_ok(const spu_context* ctx, loop_plan* p)
     return 1;
 }
 
+/* The viewport (four halfwords) and the clip (four words) of the whole surface at `s`: 0, 0, its width and its height. */
+RING_INLINE void loop_whole(uint8_t* ls, uint32_t A, uint32_t s)
+{
+    const uint8_t* const q = ls + ((s + 4u) & (SPU_LS_MASK & ~3u));
+    const uint32_t w = (uint32_t)q[0] << 8 | q[1], h = (uint32_t)q[2] << 8 | q[3];
+    ls_put_word(ls, A + 80u, 0); ls_put_word(ls, A + 84u, w << 16 | h);
+    ls_put_word(ls, A + 96u, 0); ls_put_word(ls, A + 100u, 0); ls_put_word(ls, A + 104u, w); ls_put_word(ls, A + 108u, h);
+}
+/* SPU_RING_MORE's, after their GET. Returns r80. */
+RING_INLINE u128 loop_cmd_more(uint8_t* ls, unsigned cmd, u128 r80)
+{
+    static const u128 ones = {._u32 = {~0u, ~0u, ~0u, ~0u}};
+    const u128 c = lsq(ls, RING_CMD_LS);
+    const uint32_t A = lsq(ls, RING_STATE_PTR_LS)._u32[0], dirty = lsq(ls, RING_DIRTY_PTR_LS)._u32[0];
+    switch (cmd) {
+    case 14: case 15:
+        if (cmd == 15u || !c._u32[1]) {
+            const int colour = be32_at(ls + ((A + 8u) & (SPU_LS_MASK & ~3u))) != 0, depth = be32_at(ls + ((A + 72u) & (SPU_LS_MASK & ~3u))) != 0;
+            if (cmd == 14u && colour) loop_whole(ls, A, A);
+            else if (!colour && depth) {
+                u128 v = lsq(ls, A + 80u);   /* 14's own copy of 0x5248 loads the viewport into r80 once its first word is 0 */
+                loop_whole(ls, A, A + 64u);
+                v._u32[0] = 0;
+                if (cmd == 14u) { lsq_put(ls, dirty + 0x30u, ones); return v; }
+            }
+        }
+        lsq_put(ls, dirty + 0x30u, ones);
+        return cmd == 14u ? spu_rotqbyi(c, 4) : r80;
+    case 9:
+        ls_put_word(ls, RING_STATE_LS, be32_at(ls + RING_STATE_LS) + 16u);
+        lsq_put(ls, dirty + 0x30u, ones);
+        return r80;
+    case 16:
+        ls_put_word(ls, A + 96u, c._u32[1] >> 16); ls_put_word(ls, A + 100u, c._u32[1] & 0xFFFFu);
+        ls_put_word(ls, A + 104u, c._u32[2] >> 16); ls_put_word(ls, A + 108u, c._u32[2] & 0xFFFFu);
+        lsq_put(ls, dirty + 0x30u, ones);
+        return spu_rotqbyi(c, 8);
+    case 19:
+        lsq_put(ls, dirty + 0x40u, ones);
+        /* fall through */
+    default:
+        ls_put_word(ls, RING_STATE_LS, be32_at(ls + RING_STATE_LS) + (c._u32[0] >> 8));
+        return r80;
+    }
+}
+
+#line 1273
 /* The command's local-store effects on any copy (ctx->ls when run, the check
  * mode's prediction otherwise) except a GET, which the caller does. Returns
  * r80 as the command leaves it. */
@@ -1280,11 +1410,13 @@ RING_INLINE u128 loop_cmd_ls(uint8_t* ls, unsigned cmd, u128 r80)
     case 8: loop_cmd8(ls); break;
     case 12: return loop_cmd12(ls);
     case 10: loop_4a08(ls); break;       /* after its GET */
+    case 9: case 14: case 15: case 16: case 19: case 21: return loop_cmd_more(ls, cmd, r80);
     default: break;
     }
     return r80;
 }
 
+#line 1288
 /* A brsl to 0xC4D8 and its main case, as the lifted code runs them (r0 = the
  * link is set by the caller, as the brsl sets it). */
 RING_INLINE void loop_get_wait(spu_context* ctx, const loop_plan* p)
@@ -1346,6 +1478,8 @@ RING_NOINLINE void loop_check_end(spu_context* ctx)
     const int regs_bad = memcmp(&k->r80, &r[80], 16) != 0 ||
                          (r[81]._u32[0] | r[81]._u32[1] | r[81]._u32[2] | r[81]._u32[3]) != 0;
     k->n++;
+    static __thread unsigned by[64];
+    by[k->cmd & 63u]++;
     if (bad != ~0u || regs_bad) {
         k->miss++;
         k->bad = 1;
@@ -1362,10 +1496,14 @@ RING_NOINLINE void loop_check_end(spu_context* ctx)
     if ((k->n & (k->n - 1)) == 0 && k->n >= 64) {
         fprintf(stderr, "[ring-loop] spu=%u check: %llu compared, %llu mismatches, %llu skipped\n",
                 ctx->spu_id, k->n, k->miss, k->skip);
+        fprintf(stderr, "[ring-loop] by command:");
+        for (unsigned c = 0; c < 64u; c++) if (by[c]) fprintf(stderr, " %u:%u", c, by[c]);
+        fprintf(stderr, "\n");
         fflush(stderr);
     }
 }
 
+#line 1369
 /* Each command PUTs the consumer's state (get) back to memory, where the
  * producer reads it before every command it writes, to see whether the ring
  * is full: one transfer of that line each way per command. Inside the loop
@@ -1535,6 +1673,137 @@ RING_INLINE void ring_xfer(spu_context* ctx, int one, uint32_t cmd, uint32_t mod
     }
 }
 
+/* ---- SPU_RING_BURST: the commands that are waiting, in one go -------------
+ *
+ * Inside ring_lazy every command still goes through a fetch of its own (the line's copy, the GET or its memo, the command
+ * copied out, get written back), the PUT's count, its plan and its checks, for what is a word stored and a dirty flag, or a
+ * few quadwords copied. ring_burst runs the ones the copy of the control line already shows from guest memory, where they
+ * lie one after the other: the state's address, the dirty block's and that both are clear of the ring's quadwords and the
+ * frame are checked once, a command's index and its GET's page for each. It never takes the last one there is, nor one that
+ * is not a state command (nor 9, whose data follow it in another way): that one goes through the fetch as ever, which leaves
+ * the fetch's block, the reservation, the latches and the registers as they were left. get goes on at the end of the burst,
+ * in local store; its PUT counts the commands as ring_lazy does.
+ *
+ * SPU_RING_BURST (live): the most commands in one go, 32 by default; 0 one at a time, as before. Only with SPU_DIRECT_XFER,
+ * a PUT every few commands (SPU_RING_PUT_EVERY above 1) and SPU_NATIVE_RING=1, which goes by the line's copy. */
+static int ring_burst_most(void)
+{
+    static int n = -1;
+    PS3_KNOB(n, ps3_env_int("SPU_RING_BURST", 32));
+    return n;
+}
+typedef struct ring_burst_out { u128 cmd, r80; unsigned n, steps; } ring_burst_out;
+RING_INLINE int burst_ea_ok(uint32_t ea, uint32_t size)
+{
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    const uint32_t page = ea >> 16;
+    return page && !(ea & 15u) && (ea + size - 1u) >> 16 == page && ((g_vm_page_bitmap[page >> 3] >> (page & 7u)) & 1u);
+}
+RING_INLINE void burst_copy(uint8_t* d, const uint8_t* q, uint32_t size) { for (uint32_t i = 0; i < size; i += 16u) memcpy(d + i, q + i, 16); }
+#define BURST_STATE_SIZE 0x3140u              /* the state block (0x4498 clears it) */
+#define BURST_DIRTY_SIZE 0x60u                /* the six dirty quadwords */
+RING_INLINE int burst_clear(uint32_t a, uint32_t size, uint32_t sp)   /* loop_target_ok, for a whole block */
+{
+    return !(a & 15u) && a <= SPU_LS_SIZE - size && !(a + size > 0x13300u && a < 0x13600u) && !(a + size > sp - 0x100u && a < sp + 0x20u);
+}
+RING_NOINLINE int ring_burst(spu_context* ctx, uint32_t* tags, uint32_t sp, int most, int more, ring_burst_out* o)
+{
+    uint8_t* const ls = ctx->ls;
+    const uint8_t* const vm = vm_base;
+    const uint32_t put = be32_at(ls + RING_LINE_LS), A = be32_at(ls + RING_STATE_PTR_LS), D = be32_at(ls + RING_DIRTY_PTR_LS);
+    uint32_t g = be32_at(ls + RING_STATE_LS);
+    if (g == put || !burst_clear(A, BURST_STATE_SIZE, sp) || !burst_clear(D, BURST_DIRTY_SIZE, sp) || (ctx->event_mask & 1u)) return 0;
+    static const u128 ones = {._u32 = {~0u, ~0u, ~0u, ~0u}}, set = {._u32 = {1, 1, 1, 1}};
+    const uint8_t* last = NULL;
+    unsigned n = 0, steps = 0;
+    int from80 = 0, got = 0;                  /* r80: 0 as it was, 7 or 12 as that command leaves it, 1 in o */
+    for (; n < (unsigned)most; n++) {
+        if (__builtin_expect(!burst_ea_ok(g, 16), 0)) break;
+        const uint8_t* const c = vm + g;
+        const uint32_t w0 = be32_at(c), w1 = be32_at(c + 4), type = w0 & 255u;
+        uint32_t next = g + 16u;
+        if (next == put || w0 >> 31) break;   /* the last one; DESNX_RING_SKIP=2's */
+        if (!(g & 127u)) __builtin_prefetch(vm + g + 256, 0, 3);
+        switch (type) {
+        case 7: {
+            if (w1 >= (10672u - 10320u) / 4u) goto out;
+            memcpy(ls + A + 10320u + 4u * w1, c + 8, 4);
+            /* the or of a shufb: byte 0 of the table's quadword three times, then the one each word's low four bits name */
+            const uint8_t* const t = ls + 0x12D60u + (w1 & 240u);
+            const uint32_t q0 = t[0] * 0x01010100u;
+            u128 v = lsq(ls, D);
+            v._u32[0] |= q0 | t[c[7] & 15u]; v._u32[1] |= q0 | t[c[11] & 15u]; v._u32[2] |= q0 | t[c[15] & 15u]; v._u32[3] |= q0 | t[c[3] & 15u];
+            lsq_put(ls, D, v);
+            from80 = 7; steps += 3;
+            break;
+        }
+        case 8: {
+            const uint32_t i = 24u * w1 + be32_at(c + 8);
+            if (w1 >= 20u || i >= 480u) goto out;
+            memcpy(ls + A + 10672u + 4u * i, c + 12, 4);
+            lsq_put(ls, D + 16u + (w1 & 16u), set);
+            steps += 3;
+            break;
+        }
+        case 10: {
+            const uint32_t ea = be32_at(c + 8);
+            if (w1 >= 20u || !burst_ea_ok(ea, 32)) goto out;
+            burst_copy(ls + A + 240u + 32u * w1, vm + ea, 32);
+            lsq_put(ls, D + 16u + (w1 & 16u), set);
+            got = 1; steps += 7;
+            break;
+        }
+        case 11: if (!burst_ea_ok(w1, 128)) goto out; burst_copy(ls + A + 10192u, vm + w1, 128); got = 1; steps += 6; break;
+        case 13: if (!burst_ea_ok(w1, 16)) goto out;  burst_copy(ls + A + 1136u, vm + w1, 16);   got = 1; steps += 7; break;
+        case 17: if (!burst_ea_ok(w1, 32)) goto out;  burst_copy(ls + A + 1152u, vm + w1, 32);   got = 1; steps += 7; break;
+        case 18: if (!burst_ea_ok(w1, 48)) goto out;  burst_copy(ls + A + 1184u, vm + w1, 48);   got = 1; steps += 7; break;
+        case 12: {
+            const uint32_t at = A + 880u + 16u * c[4];
+            if (c[4] >= 16u) goto out;
+            memcpy(ls + at, c + 8, 8);
+            ls[at + 8u] = c[6]; ls[at + 9u] = c[7]; ls[at + 10u] = 0; ls[at + 11u] = c[5];
+            from80 = 12; steps += 3;
+            break;
+        }
+        case 19: case 21: {
+            const uint32_t size = w0 >> 8, at = (type == 19u ? 1232u : 5328u) + 16u * w1, end = type == 19u ? 5328u : 10192u;
+            if (!more || size - 16u > 4096u - 16u || (size & 15u) || w1 >= 512u || at + size > end || !burst_ea_ok(next, size)) goto out;
+            if (next + size == put) goto out;
+            burst_copy(ls + A + at, vm + next, size);
+            if (type == 19u) lsq_put(ls, D + 0x40u, ones);
+            next += size; got = 1; steps += 9;
+            break;
+        }
+        case 14: case 15: case 16: {
+            loop_plan p;
+            if (!more) goto out;
+            memcpy(ls + RING_CMD_LS, c, 16);   /* (put back below if it is not to be) */
+            if (!loop_cmd_ok(ls, &p, sp, 1, 1) || (p.get && !burst_ea_ok(p.get_eal, p.get_size))) goto out;
+            if (p.get) { burst_copy(ls + (p.get_lsa & SPU_LS_MASK), vm + p.get_eal, p.get_size); got = 1; }
+            if (from80 == 7) o->r80 = lsq(ls, RING_DIRTY_PTR_LS); else if (from80 == 12) o->r80 = spu_il(890);
+            o->r80 = loop_cmd_ls(ls, type, o->r80);
+            from80 = 1; steps += p.steps;
+            break;
+        }
+        default: goto out;
+        }
+        last = c; g = next;
+    }
+out:
+    if (!n) { lsq_put(ls, RING_CMD_LS, o->cmd); return 0; }
+    if (from80 == 7) o->r80 = lsq(ls, RING_DIRTY_PTR_LS); else if (from80 == 12) o->r80 = spu_il(890);
+    memcpy(ls + RING_CMD_LS, last, 16);
+    o->cmd = lsq(ls, RING_CMD_LS);
+    o->n = n; o->steps = steps;
+#ifdef RING_BURST_DONE                         /* a test counts them */
+    RING_BURST_DONE(n);
+#endif
+    ls_put_word(ls, RING_STATE_LS, g);
+    t_get.next = g;                            /* (the memo's block may hold it: the fetch looks) */
+    if (got) { *tags |= 1u; ctx->mfc_tag_mask = 1; ctx->mfc_tag_status = *tags & 1u; }
+    return 1;
+}
+
 /* ring_loop's run of commands from the one the fetch just took. 1: the lifted
  * code goes on at 0x4730 with the command at 0x13560; 0: at 0x4618; -1: the
  * run needs the per-command path (nothing done). */
@@ -1543,10 +1812,11 @@ RING_NOINLINE int ring_lazy(spu_context* ctx)
     const unsigned gen = ps3_env_gen;
     u128* r = ctx->gpr;
     loop_plan p;
-    if (loop_yield(ctx, gen) || native_post_mode() != 1 || !loop_case_ok(ctx, &p)) return 1;
+    if (loop_yield(ctx, gen) || native_post_mode() != 1 || !loop_case_ok(ctx, &p, ring_more())) return 1;
     const int32_t img = ctx->image_id;
     if (!spu_put_hook_on() || (ctx->module_img_a00 && ctx->module_img_a00 != img)) return -1;
-    const int every = ring_put_every(), v2 = native_loop_v2(), one = ring_xfer_wait_on(), y2 = ring_yield2();
+    const int every = ring_put_every(), v2 = native_loop_v2(), one = ring_xfer_wait_on(), y2 = ring_yield2(), more = ring_more();
+    uint32_t* const tags = ring_direct(ctx);
     const uint32_t sp = r[1]._u32[0];
     const uint32_t eah = r[3]._u32[0], eal = r[3]._u32[1];   /* the state's home, the PUT's EA */
     const u128 d = spu_ls_read128(ctx, RING_DESC_LS);
@@ -1556,6 +1826,8 @@ RING_NOINLINE int ring_lazy(spu_context* ctx)
     u128 r80 = r[80], cmd;
     ring_put_pend pend = {0};
     ring_fetched f;
+    ring_burst_out b;
+    const int burst = v2 && tags && every > 1 && native_ring_on() == 1 ? ring_burst_most() : 0;
     unsigned n = 0, steps = 0;
     int out;
     for (;;) {
@@ -1585,15 +1857,32 @@ RING_NOINLINE int ring_lazy(spu_context* ctx)
             ctx->mfc_size = p.get_size;
             ctx->mfc_tag = 0;
             ctx->mfc_tag_mask = 1;
-            ring_xfer(ctx, one, 64, 1);
+            if (!ring_get_direct(ctx, tags, p.get_lsa & SPU_LS_MASK, p.get_eal, p.get_size)) ring_xfer(ctx, one, 64, 1);
         }
         r80 = loop_cmd_ls(ctx->ls, p.cmd, r80);
+        if (p.adv) {
+            /* 0x486C: the state PUT again, get past the constants; and the fetch goes on from there (ring_fetch_take). */
+            if (t_get.next == p.get_eal) t_get.next += p.adv;
+            if (defer) pend.n++;
+            else {
+                ctx->mfc_lsa = RING_STATE_LS; ctx->mfc_eah = eah; ctx->mfc_eal = eal; ctx->mfc_size = 16;
+                ring_xfer(ctx, one, 32, 1);
+            }
+        }
         cmd = spu_ls_read128(ctx, RING_CMD_LS);
         steps += p.steps;
         n++;
+        if (burst && !loop_yield(ctx, gen) && !ring_producer_near(ctx, eal)) {
+            b.cmd = cmd; b.r80 = r80;
+            if (ring_burst(ctx, tags, sp, burst, more, &b)) {
+                cmd = b.cmd; r80 = b.r80; steps += b.steps; n += b.n;
+                pend.n += b.n;
+                if (pend.n >= every) ring_put_out(ctx, &pend);
+            }
+        }
         /* 0x4808: the post, written out at the end. 0x4818: back to 0x4618. */
-        if (loop_yield(ctx, gen) || !ring_fetch_take(ctx, &f, 1, &pend)) { out = 0; break; }
-        if ((y2 ? loop_yield(ctx, gen) : loop_yield_after_fetch(ctx)) || !loop_cmd_ok(ctx->ls, &p, sp, v2)) { out = 1; break; }
+        if (loop_yield(ctx, gen) || !ring_fetch_take(ctx, &f, 1, &pend, tags)) { out = 0; break; }
+        if ((y2 ? loop_yield(ctx, gen) : loop_yield_after_fetch(ctx)) || !loop_cmd_ok(ctx->ls, &p, sp, v2, more)) { out = 1; break; }
     }
     /* The last command's post, then (at 0x4730) the last fetch. */
     r[80] = r80;
@@ -1606,6 +1895,7 @@ RING_NOINLINE int ring_lazy(spu_context* ctx)
     return out;
 }
 
+#line 1609
 /* From the fetch, which just took a command: run the commands it can. 1: the
  * lifted code goes on at 0x4730 with the command at 0x13560; 0: at 0x4618. */
 RING_NOINLINE int ring_loop(spu_context* ctx, int mode)
@@ -1619,7 +1909,7 @@ RING_NOINLINE int ring_loop(spu_context* ctx, int mode)
     ring_put_pend pend = {0};
     for (;;) {
         loop_plan p;
-        if (loop_yield(ctx, gen) || native_post_mode() != 1 || !loop_case_ok(ctx, &p)) {
+        if (loop_yield(ctx, gen) || native_post_mode() != 1 || !loop_case_ok(ctx, &p, mode == 2 && ring_more())) {
             ring_put_out(ctx, &pend);
             return 1;
         }

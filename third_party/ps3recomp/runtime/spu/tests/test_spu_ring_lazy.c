@@ -29,10 +29,21 @@
  * after a command or two, put moves on during the wait, at the same read in
  * both runs, and every read in a wait checks that the state was PUT first.
  *
+ * SPU_RING_MORE (9, 14, 15, 16, 19 and 21; 20 is left to the lifted code) and SPU_DIRECT_XFER have a second comparison, a third of the cases: there
+ * the first run has both at 0 and the lazy loop, hands each of these commands back, and lifted_more (below), written from
+ * the lifted handlers and not from the hook, runs it; the second has both at 1. The registers are not compared (the
+ * handlers' own leftovers are not kept), nor the GETs in the log, which the direct copies do not go through; the PUTs may
+ * differ in number, not in what memory holds at the end. Some cases cross a 64 KB page or have one that is not there.
+ *
+ * SPU_RING_BURST has a third one, a sixth of the cases: off and on, everything else the same, and the registers, the
+ * context, the local store and the memory compared as in the first.
+ *
  * Build (clang targeting MSVC, or clang-cl's driver):
  *   clang -O2 -msse4.1 -D_CRT_SECURE_NO_WARNINGS -I include -I runtime -I runtime/spu \
  *       -o test_spu_ring_lazy.exe runtime/spu/tests/test_spu_ring_lazy.c
- * Run: test_spu_ring_lazy [cases, default 20000]
+ *   gcc -std=gnu11 -O2 -msse4.1 -I include -I runtime -I runtime/spu -o test_spu_ring_lazy \
+ *       runtime/spu/tests/test_spu_ring_lazy.c -lpthread
+ * Run: test_spu_ring_lazy [cases, default 20000] [seed]
  * Exit code 0 if every case matched; the last line is a summary.
  */
 
@@ -40,6 +51,8 @@
 #include <stdint.h>
 static uint32_t test_put_read(const uint32_t* p);
 #define RING_PUT_READ(p) test_put_read(p)
+static unsigned long long g_bursts, g_burst_cmds;
+#define RING_BURST_DONE(n) (g_bursts++, g_burst_cmds += (n))
 #include "../spu_ring_hook.c"
 #include "../spu_put_hook.c"
 
@@ -64,6 +77,9 @@ SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
 #define DIRTY_LS   0x22740u
 #define SP         0x3FE30u
 
+uint8_t g_vm_page_bitmap[65536 / 8];
+static int g_more;                   /* this case has SPU_RING_MORE's commands */
+
 /* ---- the stubs: an MFC that moves the bytes at once ---------------------- */
 
 typedef struct { uint32_t cmd, lsa, eah, eal, size, tag; } xfer_rec;
@@ -71,6 +87,8 @@ static xfer_rec g_log[8192];
 static int g_nlog, g_nwait, g_since_xfer;
 static uint32_t g_tag_done;          /* the engine's tag completion bits */
 static uint32_t g_rng_commit;        /* decides which no-op commits fail */
+static int g_direct_ok;              /* spu_xfer_direct's answer */
+uint32_t* spu_xfer_direct(spu_context* ctx) { (void)ctx; return g_direct_ok ? &g_tag_done : NULL; }
 
 static void stub_xfer(spu_context* ctx, uint32_t cmd)
 {
@@ -161,8 +179,19 @@ static void ls_q(uint8_t* ls, uint32_t a, uint32_t w0, uint32_t w1, uint32_t w2,
 
 /* One random command at p (16 bytes, big-endian words): mostly the ones the
  * loop runs, with fields in their ranges. */
-static void make_cmd(uint8_t* p)
+static unsigned make_cmd(uint8_t* p)     /* the bytes after the command that are its own */
 {
+    if (g_more && rndn(3) == 0) {
+        static const unsigned more[] = {19, 19, 21, 21, 14, 14, 15, 16, 20, 9};
+        const unsigned c = more[rndn(10)], n = 1 + rndn(rndn(4) ? 12 : 64);
+        const uint32_t src = SRC_EA + 16u * rndn(4096);
+        uint32_t w0 = rnd() & 0xFFFFFF00u, w1 = rnd(), w2 = rnd();
+        if (c == 19 || c == 21) { w0 = (n * 16u) << 8; w1 = rndn(200); if (rndn(60) == 0) w0 = 0; }
+        if (c == 14) { w1 = rndn(2) ? 0 : rndn(4); w2 = src; }
+        if (c == 15) w1 = src;
+        put32(p, w0 | c); put32(p + 4, w1); put32(p + 8, w2); put32(p + 12, rnd());
+        return c == 9 ? 16u : (c == 19 || c == 21) ? w0 >> 8 : 0u;
+    }
     static const unsigned kinds[] = {8, 8, 8, 8, 8, 8, 7, 7, 12, 10, 11, 13, 17, 18};
     const unsigned r = rndn(100);
     unsigned c = kinds[rndn(sizeof kinds / sizeof kinds[0])];
@@ -181,23 +210,27 @@ static void make_cmd(uint8_t* p)
     default: break;
     }
     put32(p, w0 | c); put32(p + 4, w1); put32(p + 8, w2); put32(p + 12, w3);
+    return 0;
 }
 
 typedef struct { spu_context* ctx; uint8_t* ls; uint8_t* mem; } image;
 
-static void build(image* im, unsigned ncmd, uint32_t put_old_delta)
+static void build(image* im, unsigned ncmd, unsigned put_old_back)
 {
     spu_context* ctx = im->ctx;
     uint8_t* ls = im->ls;
     uint8_t* mem = im->mem;
     memset(ctx, 0, sizeof *ctx);
     for (unsigned i = 0; i < SPU_LS_SIZE; i += 4) put32(ls + i, rnd());
-    for (unsigned i = 0; i < GUEST_SIZE; i += 4) put32(mem + i, rnd());
+    for (unsigned i = LINE_EA; i < SRC_EA + 0x18000u; i += 4) put32(mem + i, rnd());   /* (below: never written) */
     ctx->ls = ls;
     for (int k = 0; k < 128; k++)
         for (int w = 0; w < 4; w++) ctx->gpr[k]._u32[w] = rnd();
-    const uint32_t get = RING_EA + 16u * rndn(64);
-    const uint32_t put = get + 16u * ncmd;
+    const uint32_t get = RING_EA + 16u * rndn(64) + (g_more && rndn(3) == 0 ? 0xFC00u - 16u * rndn(32) : 0u);
+    uint32_t at[64], put = get;                 /* where each command starts: put is only ever at one */
+    for (unsigned i = 0; i < ncmd; i++) { at[i] = put; put += 16u + make_cmd(mem + put); }
+    at[ncmd] = put;
+    const uint32_t put_old_delta = put - at[ncmd - put_old_back];
     ctx->gpr[1] = spu_make_preferred_u32(SP);
     ctx->gpr[1]._u32[1] = rnd(); ctx->gpr[1]._u32[2] = rnd(); ctx->gpr[1]._u32[3] = rnd();
     ctx->gpr[82] = spu_make_preferred_u32(RING_LINE_LS);
@@ -217,12 +250,16 @@ static void build(image* im, unsigned ncmd, uint32_t put_old_delta)
     ls_q(ls, RING_DESC_LS, 0x30000, 0x30800, 0x30000 + 16u * rndn(64), 0);
     /* guest memory: the control line, the commands */
     put32(mem + LINE_EA, put); put32(mem + LINE_EA + 12, LINE_EA);
-    for (unsigned i = 0; i < ncmd; i++) make_cmd(mem + get + 16u * i);
+    if (g_more) {                                /* surfaces that are not there, in the state and among those to GET */
+        for (int k = 0; k < 2; k++) if (rndn(2)) put32(ls + STATE_LS + 8 + 64 * k, 0);
+        for (unsigned i = 0; i < 4096u; i++) if (rndn(2)) put32(mem + SRC_EA + 16u * i + 8u, 0);
+    }
     g_put_at = 0;
     g_put_full = put;
     if (rndn(3) == 0) {   /* the ring empty after the first command or two: the live put is get */
-        put32(mem + LINE_EA, get + 16u * (1 + rndn(2)));
-        ls_q(ls, RING_LINE_LS, get + 16u * (1 + rndn(2)), rnd(), rnd(), LINE_EA);
+        const unsigned live = 1 + rndn(2), old = 1 + rndn(2);
+        put32(mem + LINE_EA, at[live < ncmd ? live : ncmd]);
+        ls_q(ls, RING_LINE_LS, at[old < ncmd ? old : ncmd], rnd(), rnd(), LINE_EA);
         /* and put moves on during the wait, at a read within it or past it */
         if (rndn(2)) g_put_at = 1 + rndn(RING_WAIT_READS + 8);
     }
@@ -236,6 +273,62 @@ static int fetch_only_reg(int k)
 {
     return k == 10 || k == 13 || k == 14 || (k >= 52 && k <= 58) || k == 61 || k == 63 ||
            (k >= 70 && k <= 76) || k == 78 || k == 79;
+}
+
+static uint32_t get32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static void move16(spu_context* ctx, uint32_t cmd, uint32_t lsa, uint32_t ea, uint32_t size)
+{
+    ctx->mfc_lsa = lsa; ctx->mfc_eah = 0; ctx->mfc_eal = ea; ctx->mfc_size = size; ctx->mfc_tag = 0; ctx->mfc_tag_mask = 1;
+    stub_xfer(ctx, cmd); stub_wait(ctx, 2);
+}
+/* The command at 0x13560 as the lifted code runs it from 0x4730 to 0x4618, for SPU_RING_MORE's. 0: not one of them. */
+static int lifted_more(spu_context* ctx)
+{
+    uint8_t* const ls = ctx->ls;
+    uint8_t c[16];
+    memcpy(c, ls + RING_CMD_LS, 16);
+    const unsigned k = c[3];
+    const uint32_t A = STATE_LS, size = get32(c) >> 8, w1 = get32(c + 4);
+    if (k != 9 && k != 14 && k != 15 && k != 16 && k != 19 && k != 20 && k != 21) return 0;
+    if ((k == 19 || k == 21) && !size) return 0;                 /* a GET of nothing: neither run takes it */
+    u128 r80 = ctx->gpr[80];
+    const u128 cmd = spu_ls_read128(ctx, RING_CMD_LS), d = spu_ls_read128(ctx, RING_DESC_LS), seg0 = spu_ls_read128(ctx, RING_SEG_LS);
+    move16(ctx, 32, RING_STATE_LS, STATE_EA, 16);
+    const uint32_t get = get32(ls + RING_STATE_LS);
+    uint32_t step = 0, dirty = 0x30;
+    switch (k) {
+    case 9:  move16(ctx, 64, A + 80, get, 16); step = 16; break;
+    case 19: move16(ctx, 64, A + 1232 + 16 * w1, get, size); step = size; dirty = 0x40; break;
+    case 21: move16(ctx, 64, A + 5328 + 16 * w1, get, size); step = size; dirty = 0; break;
+    case 20: memcpy(ls + A + 12592, c + 4, 4); dirty = 0; break;
+    case 16:
+        for (int i = 0; i < 4; i++) { memset(ls + A + 96 + 4 * i, 0, 2); memcpy(ls + A + 98 + 4 * i, c + 4 + 2 * i, 2); }
+        for (int i = 0; i < 4; i++) r80._u32[i] = cmd._u32[(i + 2) & 3];
+        break;
+    case 14: move16(ctx, 64, A + 16 * w1, get32(c + 8), 16); for (int i = 0; i < 4; i++) r80._u32[i] = cmd._u32[(i + 1) & 3]; break;
+    default: move16(ctx, 64, A + 64, w1, 16); break;
+    }
+    if (k == 15 || (k == 14 && !w1)) {       /* the first colour surface when there is one (14 only), else the depth one */
+        const uint8_t* s = get32(ls + A + 8) ? (k == 14 ? ls + A : NULL) : get32(ls + A + 72) ? ls + A + 64 : NULL;
+        if (s) {
+            if (k == 14 && s != ls + A) {    /* the depth one: 0x4C.. loads A + 80 into r80 after its stores at + 80 and + 82 */
+                r80 = spu_ls_read128(ctx, A + 80);
+                r80._u32[0] = 0;
+            }
+            uint8_t wh[4];
+            memcpy(wh, s + 4, 4);
+            memset(ls + A + 80, 0, 4); memcpy(ls + A + 84, wh, 4);
+            memset(ls + A + 96, 0, 16); memcpy(ls + A + 106, wh, 2); memcpy(ls + A + 110, wh + 2, 2);
+        }
+    }
+    if (dirty) memset(ls + DIRTY_LS + dirty, 0xFF, 16);
+    if (step) { put32(ls + RING_STATE_LS, get + step); move16(ctx, 32, RING_STATE_LS, STATE_EA, 16); }
+    u128 seg = seg0;
+    seg._u32[3] = d._u32[2];
+    ctx->gpr[80] = r80; ctx->gpr[81] = spu_andi(ctx->gpr[83], 255);
+    ring_post_frame(ctx, SP, spu_link(RING_POST_END), seg);
+    ring_post_regs(ctx, d, seg0, spu_andi(cmd, 255), ctx->image_id);
+    return 1;
 }
 
 static int same_ctx(const spu_context* a, const spu_context* b, int at_fetch, char* why)
@@ -268,17 +361,18 @@ static void set_knob(const char* k, int v)
 int main(int argc, char** argv)
 {
     const unsigned cases = argc > 1 ? (unsigned)atoi(argv[1]) : 20000u;
+    if (argc > 2) g_rng = (uint32_t)atoi(argv[2]) * 2654435761u;
     image im[2];
     for (int i = 0; i < 2; i++) {
         im[i].ctx = (spu_context*)calloc(1, sizeof(spu_context));
         im[i].ls = (uint8_t*)malloc(SPU_LS_SIZE);
-        im[i].mem = (uint8_t*)malloc(GUEST_SIZE);
+        im[i].mem = (uint8_t*)calloc(1, GUEST_SIZE);
         if (!im[i].ctx || !im[i].ls || !im[i].mem) { fprintf(stderr, "out of memory\n"); return 2; }
     }
     static xfer_rec log0[8192];
     int nlog0 = 0;
     unsigned bad = 0, ran = 0, lazy_runs = 0;
-    unsigned long long waits[2] = {0, 0}, cmds = 0;
+    unsigned long long waits[2] = {0, 0}, cmds = 0, handed[2] = {0, 0}, late[2] = {0, 0};
     for (unsigned c = 0; c < cases; c++) {
         /* knobs for this case */
         const int every = (int[]){16, 16, 16, 1, 3, 8}[c % 6];
@@ -288,8 +382,15 @@ int main(int argc, char** argv)
         set_knob("SPU_RING_GET_SKIP", skip);
         set_knob("SPU_NATIVE_RING", ring);
         set_knob("SPU_RING_WAIT", (int[]){4, 64, 0}[(c / 7) % 3]);
-        const unsigned ncmd = 1 + rndn(40);
-        const uint32_t put_old_delta = rndn(2) ? 0u : 16u * rndn(ncmd + 1);
+        const int lots = c % 6 == 1;                 /* SPU_RING_BURST: 0 and a number of commands, the rest the same */
+        const int more = c % 3 == 2 || lots, most = (int[]){32, 5, 1, 64}[(c / 9) % 4];
+        g_more = more;
+        g_direct_ok = lots || rndn(8) != 0;
+        memset(g_vm_page_bitmap, 0, sizeof g_vm_page_bitmap);       /* (a ring gone past its put reads any address: not there) */
+        memset(g_vm_page_bitmap, 0xFF, (GUEST_SIZE >> 16) / 8u);
+        if (rndn(4) == 0) g_vm_page_bitmap[(SRC_EA >> 16) >> 3] &= (uint8_t)~(1u << ((SRC_EA >> 16) & 7));
+        const unsigned ncmd = 1 + rndn(more && rndn(2) ? 4 : 40);   /* (short: a command's r80 is seen at the end of the run) */
+        const unsigned put_old_delta = rndn(2) ? 0u : rndn(ncmd + 1);
         const uint32_t seed = rnd(), tag0 = rndn(4) == 0 ? 0u : 1u, commit_seed = rnd();
         ring_get_memo memo0 = {0};
         memo0.ctx = rndn(2) ? im[0].ctx : NULL;   /* (the context pointer differs between the runs) */
@@ -299,7 +400,10 @@ int main(int argc, char** argv)
         for (int m = 0; m < 2; m++) {
             g_rng = seed;
             build(&im[m], ncmd, put_old_delta);
-            set_knob("SPU_RING_LAZY", m);
+            set_knob("SPU_RING_LAZY", more ? 1 : m);
+            set_knob("SPU_RING_MORE", lots ? 1 : more ? m : 0);
+            set_knob("SPU_DIRECT_XFER", lots ? 1 : more ? m : 0);
+            set_knob("SPU_RING_BURST", lots && !m ? 0 : most);
             ps3_env_gen++;
             g_spu_ch_diag_gen = ps3_env_gen;
             vm_base = im[m].mem;
@@ -311,6 +415,14 @@ int main(int argc, char** argv)
             t_get = memo0;
             if (memo0.ctx) t_get.ctx = im[m].ctx;
             rc[m] = spu_hook_ring_fetch(im[m].ctx);
+            while (more && rc[m] == 1 && lifted_more(im[m].ctx)) { handed[m]++; rc[m] = spu_hook_ring_fetch(im[m].ctx); }
+            if (more) {
+                /* get as memory has it: this command's or, when its PUT was the first of a deferred row, the one before's
+                 * end; the lifted code PUTs it first thing at 0x4730 */
+                const uint32_t ls_get = get32(im[m].ls + RING_STATE_LS), pub = get32(im[m].mem + STATE_EA);
+                if (rc[m] == 0 ? pub != ls_get : pub != ls_get && pub != ls_get - 16u) late[m]++;
+                if (rc[m] == 1) memcpy(im[m].mem + STATE_EA, im[m].ls + RING_STATE_LS, 16);
+            }
             stale[m] = g_put_stale - stale0;
             waits[m] += (unsigned)g_nwait;
             memo_after[m] = t_get;
@@ -324,7 +436,19 @@ int main(int argc, char** argv)
         if (ok && (stale[0] || stale[1])) { strcpy(why, "state not PUT before a wait"); ok = 0; }
         if (ok) {
             spu_context a = *im[0].ctx, b = *im[1].ctx;
+            if (more && !lots) {     /* what the rest of the lifted loop reads */
+                static const int live[] = {1, 80, 81, 82, 83, 84, 85};
+                for (unsigned i = 0; i < 7 && ok; i++)
+                    if (memcmp(&a.gpr[live[i]], &b.gpr[live[i]], 16)) { sprintf(why, "r%d", live[i]); ok = 0; }
+                if (ok && (a.event_mask != b.event_mask || a.mfc_tag_mask != b.mfc_tag_mask || a.resv_valid != b.resv_valid || a.image_id != b.image_id)) {
+                    strcpy(why, "context"); ok = 0;
+                }
+            } else {
+            /* the state's PUTs fall on other commands, so after a last command with data (9, 19, 21) the latches may be the PUT's
+             * or its GET's; each of the program's transfers writes them all first */
+            if (lots) { b.mfc_lsa = a.mfc_lsa; b.mfc_eah = a.mfc_eah; b.mfc_eal = a.mfc_eal; b.mfc_size = a.mfc_size; }
             ok = same_ctx(&a, &b, rc[0] == 0, why);
+            }
         }
         if (ok && memcmp(im[0].ls, im[1].ls, SPU_LS_SIZE)) {
             unsigned i = 0;
@@ -332,9 +456,15 @@ int main(int argc, char** argv)
             snprintf(why, sizeof why, "LS 0x%05X", i);
             ok = 0;
         }
-        if (ok && memcmp(im[0].mem, im[1].mem, GUEST_SIZE)) { strcpy(why, "guest memory"); ok = 0; }
-        if (ok && memcmp(&memo_after[0], &memo_after[1], sizeof memo_after[0])) { strcpy(why, "GET memo"); ok = 0; }
-        if (ok && (nlog0 != g_nlog || memcmp(log0, g_log, sizeof(xfer_rec) * (size_t)g_nlog))) {
+        if (ok && memcmp(im[0].mem, im[1].mem, GUEST_SIZE)) {
+            unsigned i = 0;
+            while (im[0].mem[i] == im[1].mem[i]) i++;
+            i &= ~3u;
+            snprintf(why, sizeof why, "guest memory 0x%X: %08X vs %08X (return %d)", i, get32(im[0].mem + i), get32(im[1].mem + i), rc[0]);
+            ok = 0;
+        }
+        if (ok && !more && memcmp(&memo_after[0], &memo_after[1], sizeof memo_after[0])) { strcpy(why, "GET memo"); ok = 0; }
+        if (ok && !more && (nlog0 != g_nlog || memcmp(log0, g_log, sizeof(xfer_rec) * (size_t)g_nlog))) {
             snprintf(why, sizeof why, "transfers (%d vs %d)", nlog0, g_nlog);
             ok = 0;
         }
@@ -350,5 +480,8 @@ int main(int argc, char** argv)
     printf("%u cases (%u ran commands natively, %llu steps, put moved in %llu waits), %u differ; "
            "tag waits: per-command %llu, lazy %llu\n",
            ran, lazy_runs, cmds, g_put_moves / 2, bad, waits[0], waits[1]);
+    printf("handed back to the lifted code: %llu of SPU_RING_MORE's with it off, %llu with it on\n", handed[0], handed[1]);
+    printf("in bursts: %llu commands in %llu\n", g_burst_cmds, g_bursts);
+    printf("get left late in memory at the end of a run: %llu, %llu\n", late[0], late[1]);
     return bad ? 1 : 0;
 }

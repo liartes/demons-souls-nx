@@ -216,7 +216,7 @@ extern PS3_LIFT_HIDDEN struct spu_coh_armed_line_t { int v; unsigned stk_lim; un
  * ones (PPU_WWATCH, PPU_WVAL) see nothing of the lifted code in such a build. */
 #define vm_inl_rd(ea) ((void)(ea), 1)
 #define VM_INL_HOLE(ea) 0
-PPU_VM_INL int vm_inl_wr(uint32_t ea) { return !g_vm_pages.ask[ea >> VM_CARD_SHIFT]; }
+PPU_VM_INL int vm_inl_wr(uint32_t ea) { VM_STORE_NOTE(ea, 8); return !g_vm_pages.ask[ea >> VM_CARD_SHIFT]; }
 static inline int vm_inl_wr_line(uint32_t ea)
 {
     return (ea >> 16) != 0 && !((g_spu_coh_bitmap[ea >> 10] >> (ea >> 7 & 7)) & 1u);
@@ -408,7 +408,7 @@ static inline uint8_t* vm_stk_run(uint64_t a, uint32_t span)
 #endif
 #ifdef PPU_VM_DIRECT
 #define vm_inl_rd_ai(ea) ((void)(ea), 1)
-PPU_VM_AI int vm_inl_wr_ai(uint32_t ea) { return !g_vm_pages.ask[ea >> VM_CARD_SHIFT]; }
+PPU_VM_AI int vm_inl_wr_ai(uint32_t ea) { VM_STORE_NOTE(ea, 8); return !g_vm_pages.ask[ea >> VM_CARD_SHIFT]; }
 #else
 PPU_VM_AI int vm_inl_rd_ai(uint32_t ea) { return ea - 0x10000u < g_vm_inl_rd_lim; }
 PPU_VM_AI int vm_inl_wr_ai(uint32_t ea)
@@ -510,6 +510,7 @@ static inline uint8_t* vm_st_run(uint64_t a, uint32_t span)
     const uint32_t ea = (uint32_t)a, last = ea + span - 1u;
 #ifdef PPU_VM_DIRECT
     if (last < ea) return (uint8_t*)0;
+    VM_STORE_NOTE(ea, span);
     if (__builtin_expect(!(g_vm_pages.ask[ea >> VM_CARD_SHIFT] | g_vm_pages.ask[last >> VM_CARD_SHIFT]), 1) &&
         *(volatile unsigned*)&g_spu_coh_armed_line.st_run) {
         vm_card_mark(ea);

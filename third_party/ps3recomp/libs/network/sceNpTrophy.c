@@ -24,6 +24,7 @@
 #include "ps3emu/guest_call.h"
 #include "ps3emu/sys_lang.h"
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -372,9 +373,42 @@ static void trophy_load(TrophyContext* ctx)
     trophy_file_path(ctx->id, ctx->num, path, sizeof path);
     memset(&ctx->prog, 0, sizeof ctx->prog);
     rc = trophy_load_file(path, &ctx->prog);
+    if (rc == 0) {   /* a power cut inside trophy_replace */
+        char old[1100];
+        snprintf(old, sizeof old, "%s.old", path);
+        if (trophy_load_file(old, &ctx->prog) < 0)
+            memset(&ctx->prog, 0, sizeof ctx->prog);
+    }
     ctx->file_unreadable = (rc < 0);
     if (rc < 0)
         TLOG("WARNING: %s is not a trophy file; it is kept (renamed) before the first save\n", path);
+}
+
+/* tmp takes path's place. Where rename() does not replace a file (Horizon's FAT: every save after the first one failed,
+ * and all trophies but the first were lost), the old one steps aside as path.old until the new one is in; trophy_load
+ * takes path.old when a power cut left only that. */
+static int trophy_replace(const char* tmp, const char* path)
+{
+    char old[1100];
+    int first;
+    snprintf(old, sizeof old, "%s.old", path);
+    if (rename(tmp, path) == 0) {
+        remove(old);
+        return 1;
+    }
+    first = errno;
+    remove(old);
+    if (rename(path, old) == 0) {
+        if (rename(tmp, path) == 0) {
+            remove(old);
+            return 1;
+        }
+        TLOG("WARNING: %s: rename failed (errno %d, then %d)\n", path, first, errno);
+        rename(old, path);
+        return 0;
+    }
+    TLOG("WARNING: %s: rename failed (errno %d, then %d)\n", path, first, errno);
+    return 0;
 }
 
 static int trophy_save(TrophyContext* ctx)
@@ -416,7 +450,7 @@ static int trophy_save(TrophyContext* ctx)
 #ifdef _WIN32
         ok = MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
-        ok = rename(tmp, path) == 0;
+        ok = trophy_replace(tmp, path);
 #endif
     }
     if (!ok) {

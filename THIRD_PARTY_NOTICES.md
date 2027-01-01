@@ -40,6 +40,7 @@ it. Each folder of `third_party/` keeps its own license file.
 | [SDL2](https://www.libsdl.org) and [zlib](https://zlib.net) | zlib |
 | [FFmpeg](https://ffmpeg.org) 8.1.4, its MPEG-2 video decoder alone (libavcodec, libavutil), for the game's movies | LGPL-2.1 or later (`third_party/ffmpeg/COPYING.LGPLv2.1`). [Its source](https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz) is used unchanged, built by `third_party/ffmpeg/build.sh` with none of its GPL or non-free parts, and the NRO can be linked again with a changed one by the steps of [docs/build.md](docs/build.md) |
 | [Mesa](https://mesa3d.org), which SDL2's package links | MIT |
+| [Zstandard](https://github.com/facebook/zstd), its decompressor, in the packed NRO's loader | BSD-3-Clause |
 
 ## Fonts
 
@@ -53,7 +54,8 @@ it. Each folder of `third_party/` keeps its own license file.
 ## Ideas taken from other ports
 
 No code of these is here: [ds2-nx](https://github.com/liartes/ds2-nx) (the start's screens, a shader list prepared at the first start) and
-boku3-nx (the compiler flags of the translated code).
+boku3-nx (the compiler flags of the translated code). The packed NRO follows an idea of mf2_nx and renut_nx_ultimate_base; its loader and its
+tool were written for this port.
 
 ## The game
 

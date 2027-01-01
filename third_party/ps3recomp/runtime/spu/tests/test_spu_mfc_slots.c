@@ -54,6 +54,7 @@ uint32_t ppu_vm_size = 0;
 
 /* The unit under test. */
 #include "../spu_channels.c"
+int g_spurs_log;   /* libs/spurs/cellSpurs.c, not linked here */
 
 /* ---------------------------------------------------------------------------
  * Harness

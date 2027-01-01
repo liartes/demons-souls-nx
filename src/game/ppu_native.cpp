@@ -48,7 +48,13 @@ static int nat_check(void)
 enum { NAT_J = 4096 };
 static __thread uint32_t t_j_ea[NAT_J], t_j_n, t_j_over;
 static __thread uint8_t  t_j_b[NAT_J][16], t_j_len[NAT_J];
-static __thread int t_chk;   /* this call writes into the journal */
+#ifdef DESNX_STORE_LOG
+extern "C" { __thread int desnx_store_log; }
+#define NAT_ST_ZERO (t_st_done = 1, 0)   /* the native did its work: what it left to the lift is no store forgotten */
+#define t_chk desnx_store_log   /* (the lifted stores are told of while a call is checked) */
+#else
+static __thread int t_chk;   /* this call writes into the journal */ enum { NAT_ST_ZERO = 0 };
+#endif
 static __thread uint32_t t_chk_fn;   /* the function checked: one called under it (native too) is the lift's meanwhile */
 static __thread int t_j_skip;        /* this call cannot be checked (ppu_native_ring.inc): its journal is dropped */
 static __thread uint32_t t_dbg[64], t_dbg_n;   /* (check mode: a native's inputs, printed when it differs) */
@@ -63,6 +69,32 @@ static void nat_saw(uint32_t ea, uint32_t len)
     if (t_saw_n >= NAT_SAW || len > NAT_SAW_LEN) return;
     t_saw_ea[t_saw_n] = ea; t_saw_len[t_saw_n] = len; memcpy(t_saw_b[t_saw_n], vm_base + ea, len); t_saw_n++;
 }
+#ifdef DESNX_STORE_LOG
+/* The journal tells a store of the native's that is wrong, not one it forgets (the fog of the vertex programs, issue 11). A
+ * test build (-DDESNX_STORE_LOG=ON) keeps the quadwords the lift wrote during the call, with what they held before: what it
+ * changed and the journal has not is one. Its own frames are left out (below the caller's r1, and the caller's save area). */
+enum { NAT_ST = 8192 };
+struct nat_st_row { uint32_t gen, ea; uint8_t was[16]; };
+static __thread nat_st_row* t_st;
+static __thread uint32_t t_st_gen, t_st_n, t_st_sp, t_st_done;
+static nat_st_row* nat_st_find(uint32_t q)
+{
+    for (uint32_t h = (q >> 4) * 2654435761u >> 19;; h = (h + 1) & (NAT_ST - 1)) if (t_st[h].gen != t_st_gen || t_st[h].ea == q) return &t_st[h];
+}
+extern "C" void desnx_store_note(uint32_t ea, uint32_t n)
+{
+    if (!t_st && !(t_st = (nat_st_row*)calloc(NAT_ST, sizeof *t_st))) return;
+    for (uint32_t q = ea & ~15u; q < ea + n && t_st_n < NAT_ST / 2; q += 16u) {
+        if (q - (t_st_sp - 0x40000u) < 0x40080u) continue;
+        nat_st_row* const r = nat_st_find(q);
+        if (r->gen == t_st_gen) continue;
+        r->gen = t_st_gen; r->ea = q; memcpy(r->was, vm_base + q, 16); t_st_n++;
+    }
+}
+#define NAT_ST_OPEN(ctx) (t_st_gen++, t_st_n = t_st_done = 0, t_st_sp = (uint32_t)(ctx)->gpr[1])
+#else
+#define NAT_ST_OPEN(ctx) ((void)0)
+#endif
 static void nat_j(uint32_t ea, const void* b, uint32_t len)
 {
     if (t_j_n >= NAT_J) { t_j_over = 1; return; }   /* (the rest unchecked) */
@@ -102,7 +134,7 @@ extern "C" void desnx_nat_post(uint32_t addr)
     if (!t_chk || t_chk_fn != addr) return;
     t_chk = 0;
     /* counted a function at a time (one that differs often must not hide another) */
-    static struct { uint32_t addr, calls, differ, left, moved; } fn[256];
+    static struct { uint32_t addr, calls, differ, left, moved, forgets; } fn[256];
     uint32_t h = (addr >> 2) * 2654435761u >> 24;
     for (;; h = (h + 1) & 255) {
         uint32_t was = __atomic_load_n(&fn[h].addr, __ATOMIC_RELAXED);
@@ -126,6 +158,26 @@ extern "C" void desnx_nat_post(uint32_t addr)
     for (uint32_t k = 0; k < t_j_n; k++)
         if (memcmp(vm_base + t_j_ea[k], t_j_b[k], t_j_len[k])) bad++;
     const uint32_t calls = __atomic_add_fetch(&fn[h].calls, 1, __ATOMIC_RELAXED);
+#ifdef DESNX_STORE_LOG
+    if (t_st && t_st_n && t_st_done) {
+        for (uint32_t k = 0; k < t_j_n; k++)
+            for (uint32_t c = 0; c < t_j_len[k]; c++) {
+                nat_st_row* const r = nat_st_find((t_j_ea[k] + c) & ~15u);
+                if (r->gen == t_st_gen) r->was[(t_j_ea[k] + c) & 15u] = t_j_b[k][c];
+            }
+        uint32_t many = 0;
+        for (uint32_t i = 0; i < NAT_ST; i++) {
+            const nat_st_row* const r = &t_st[i];
+            if (r->gen != t_st_gen || !memcmp(vm_base + r->ea, r->was, 16) || many++) continue;
+            if (!bad && __atomic_add_fetch(&fn[h].forgets, 1, __ATOMIC_RELAXED) <= 4) {
+                uint32_t w[4], v[4]; memcpy(w, r->was, 16); memcpy(v, vm_base + r->ea, 16);
+                fprintf(stderr, "[native] forgets: func_%08X at %08X: %08X %08X %08X %08X, the lift %08X %08X %08X %08X, call %u (r1 %08X, %u of ours)\n", addr, r->ea,
+                        __builtin_bswap32(w[0]), __builtin_bswap32(w[1]), __builtin_bswap32(w[2]), __builtin_bswap32(w[3]), __builtin_bswap32(v[0]),
+                        __builtin_bswap32(v[1]), __builtin_bswap32(v[2]), __builtin_bswap32(v[3]), calls, t_st_sp, t_j_n);
+            }
+        }
+    }
+#endif
     if (bad) {
         for (uint32_t k = 0; k < t_saw_n; k++)
             if (memcmp(vm_base + t_saw_ea[k], t_saw_b[k], t_saw_len[k])) {
@@ -171,13 +223,14 @@ extern "C" void desnx_nat_post(uint32_t addr)
 /* At the top of each: off -> the lift; checking -> the journal, then the lift. NAT_DONE() at its end. */
 #define NAT_GATE(a) do { static int on_ = -1; if (on_ < 0) on_ = nat_on(0x##a##u); if (!on_) return 0; \
                          if (nat_check()) { if (t_chk) return 0; t_chk = 1; t_chk_fn = 0x##a##u; \
-                                            t_j_n = t_j_over = t_saw_n = 0; t_j_skip = 0; t_j_gen++; } } while (0)
-#define NAT_DONE() return t_chk ? 0 : 1
+                                            t_j_n = t_j_over = t_saw_n = 0; t_j_skip = 0; t_j_gen++; \
+                                            NAT_ST_OPEN(ctx); } } while (0)
+#define NAT_DONE() return t_chk ? NAT_ST_ZERO : 1
 /* The result in r3 and done; checking: r3 left as it was for the lift, and compared after it. */
-#define NAT_RET3(v) do { const uint64_t v_ = (v); if (t_chk) { t_r3_ctx = ctx; t_r3_want = v_; return 0; } \
+#define NAT_RET3(v) do { const uint64_t v_ = (v); if (t_chk) { t_r3_ctx = ctx; t_r3_want = v_; return NAT_ST_ZERO; } \
                          ctx->gpr[3] = v_; return 1; } while (0)
 /* The result in f1 and done; checking: f1 left as it was for the lift, and compared after it. */
-#define NAT_RETF1(v) do { const double v_ = (v); if (t_chk) { t_f1_ctx = ctx; t_f1_want = v_; return 0; } \
+#define NAT_RETF1(v) do { const double v_ = (v); if (t_chk) { t_f1_ctx = ctx; t_f1_want = v_; return NAT_ST_ZERO; } \
                           ctx->fpr[1] = v_; return 1; } while (0)
 /* A float kept apart: no multiply-add fused across it (the lift rounds each vector result into ctx->vr). */
 static inline float nofuse(float x)

@@ -3287,7 +3287,7 @@ extern "C" void des_stamina_carry(ppu_context* ctx, uint32_t addr)
     vm_writef(timer, rest);
 }
 
-#if !DES_DEV
+#if !DES_DEV && !defined(DESNX_CHEATS)   /* (the Switch port: src/platform/nx_des_cheats.cpp) */
 /* Release builds: the dev hook lines in insn_hooks.txt (docs/55) call this
  * empty function, and no cheat is ever used. Developer builds (cmake
  * -DDES_DEV=ON) link des_dev.cpp's instead. */

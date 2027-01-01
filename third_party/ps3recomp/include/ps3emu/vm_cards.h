@@ -38,6 +38,21 @@ extern PS3_LIFT_HIDDEN struct vm_pages_t g_vm_pages;
 #ifdef __cplusplus
 }
 #endif
+/* DESNX_STORE_LOG (a test build): before each store of the lifted code, while desnx_store_log is set, desnx_store_note is
+ * told of it and keeps what was there (src/game/ppu_native.cpp: what a native function forgets to write). */
+#ifdef DESNX_STORE_LOG
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern __thread int desnx_store_log;
+void desnx_store_note(uint32_t ea, uint32_t n);
+#ifdef __cplusplus
+}
+#endif
+#define VM_STORE_NOTE(ea, n) do { if (__builtin_expect(desnx_store_log, 0)) desnx_store_note(ea, n); } while (0)
+#else
+#define VM_STORE_NOTE(ea, n) ((void)0)
+#endif
 static inline __attribute__((always_inline)) void vm_card_mark(uint32_t ea)
 {
     g_vm_cards[ea >> VM_CARD_SHIFT] = __atomic_load_n(&g_vm_card_epoch, __ATOMIC_RELAXED);
@@ -52,6 +67,7 @@ static inline void vm_card_mark_range(uint32_t ea, uint32_t len)
 /* A lifted vector store (stvx, stvewx: at most 16 bytes inside one aligned quadword, so one page). */
 static inline __attribute__((always_inline)) void vm_card_memcpy(uint8_t* base, uint32_t ea, const void* src, uint32_t n)
 {
+    VM_STORE_NOTE(ea, n);
     __builtin_memcpy(base + ea, src, n);
     vm_card_mark(ea);
 }

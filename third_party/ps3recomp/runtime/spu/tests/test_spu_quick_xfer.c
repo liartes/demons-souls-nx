@@ -52,6 +52,7 @@ int main(void)
         uint32_t size = (rnd() % 17) * 16, ea = BASE - 0x100 + (rnd() % (ARENA + 0x100)), lsa = rnd() % SPU_LS_SIZE;
         if (how) { ea &= ~15u; lsa &= ~15u; } else if (rnd() & 1) lsa = (lsa & ~15u) | (ea & 15u);
         if (how == 1) size = rnd() % 0x4100;
+        if (how >= 13) size = (rnd() % 0x410) * 16;
         if (how == 2) size = 1u << (rnd() % 5);
         if (how == 3) ea = (ea & 0xFFFF0000u) + 0x10000u - (rnd() % 20) * 16;
         if (how == 4) lsa = SPU_LS_SIZE - (rnd() % 20) * 16;

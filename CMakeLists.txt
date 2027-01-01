@@ -4,8 +4,8 @@ if(NOT DEFINED CMAKE_TOOLCHAIN_FILE AND DEFINED ENV{DEVKITPRO})
 	set(CMAKE_TOOLCHAIN_FILE "$ENV{DEVKITPRO}/cmake/Switch.cmake")
 endif()
 
-project(demons-souls-nx VERSION 0.1.1 LANGUAGES C CXX ASM)
-set(DESNX_BUILD 139)     # one more for each NRO given to someone: the log and the crash report say it
+project(demons-souls-nx VERSION 0.1.2 LANGUAGES C CXX ASM)
+set(DESNX_BUILD 147)     # one more for each NRO given to someone: the log and the crash report say it
 
 if(NOT NINTENDO_SWITCH)
 	message(FATAL_ERROR "DemonSoulsNX targets the Nintendo Switch: configure it with the devkitA64 toolchain.")
@@ -248,6 +248,7 @@ if(DESNX_RUNTIME AND DESNX_HOST)
 		${CMAKE_SOURCE_DIR}/src/platform/nx_des_threads.c    # two of the game's thread splits (tools/thread_patch.py)
 		${CMAKE_SOURCE_DIR}/src/platform/nx_des_cull.c       # the models looked at before they are drawn (tools/thread_patch.py)
 		${CMAKE_SOURCE_DIR}/src/platform/nx_des_area.cpp      # DES_AREA: an area loaded on demand
+		${CMAKE_SOURCE_DIR}/src/platform/nx_des_cheats.cpp    # DES_GOD, DES_ATK, DES_SOULS
 		${CMAKE_SOURCE_DIR}/src/platform/nx_switch_bench.c   # what a wait costs (DESNX_SWITCH_BENCH)
 		${CMAKE_SOURCE_DIR}/src/platform/nx_waits.c          # who waits, how often (DESNX_WAITS)
 		${CMAKE_SOURCE_DIR}/src/platform/nx_game_io.c        # the game's file I/O, counted
@@ -283,7 +284,7 @@ if(DESNX_RUNTIME AND DESNX_HOST)
 		PS3_GAME_SPLIT PS3_GAME_MODULE_NAME="des_game" PS3_GAME_MODULE_INIT="des_game_init")
 	target_include_directories(desnx_host PRIVATE ${PS3RECOMP}/libs/video/gpu)
 	set_property(SOURCE ${SOULBRANDT_PORT}/des_options.cpp ${SOULBRANDT_PORT}/des_menu_sfx.cpp
-		APPEND PROPERTY COMPILE_DEFINITIONS DES_DEV=0)
+		APPEND PROPERTY COMPILE_DEFINITIONS DES_DEV=0 DESNX_CHEATS)
 	target_link_libraries(desnx_host PUBLIC ps3recomp_runtime)
 
 	# The deko3D backend of the portable renderer and the core compiled for it (stage 12,
@@ -495,6 +496,22 @@ elseif(DESNX_PGO STREQUAL "use")
 elseif(NOT DESNX_PGO STREQUAL "")
 	message(FATAL_ERROR "DESNX_PGO: empty, gen or use, not ${DESNX_PGO}")
 endif()
+# DESNX_PGO_AGAIN=<sources of the runtime, the renderer or the host side, from the top folder>: in a build that uses the profile,
+# these get counters in place of theirs, to train again the few files that changed: the rest stays as fast as it is, and a dump
+# (DESNX_PGO_DUMP) holds these files only, to put in DESNX_PGO_DIR over the old ones. Then empty again. A whole new profile on
+# 2026-12-30 gave nothing to see (0.5 % of the CPU at the Palace); six files with new functions, trained again: 2 % on 2027-01-01.
+set(DESNX_PGO_AGAIN "" CACHE STRING "with DESNX_PGO=use: the sources that get counters, to train them again")
+if(DESNX_PGO_AGAIN)
+	if(NOT DESNX_PGO STREQUAL "use")
+		message(FATAL_ERROR "DESNX_PGO_AGAIN goes with DESNX_PGO=use")
+	endif()
+	list(TRANSFORM DESNX_PGO_AGAIN PREPEND ${CMAKE_SOURCE_DIR}/ OUTPUT_VARIABLE _desnx_again)
+	set_property(SOURCE ${_desnx_again} TARGET_DIRECTORY ps3recomp_runtime desnx_gpu desnx_host APPEND PROPERTY COMPILE_OPTIONS
+		-fno-profile-use -fprofile-generate=/pgo -fprofile-update=single)
+	foreach(t ps3recomp_runtime desnx_gpu desnx_host)   # (after them on the link line: only their objects ask for its functions)
+		target_link_libraries(${t} PUBLIC gcov)
+	endforeach()
+endif()
 # src/platform has sources in desnx_host too, and some run before libnx is set up (nx_image.c moves the whole program): a
 # counter there reads a thread-local that does not exist yet, and the NRO dies at its first instructions (2026-12-14).
 if(DESNX_PGO AND DESNX_PGO_RUNTIME)
@@ -533,8 +550,13 @@ if(DESNX_VM_DIRECT)
 	set_property(SOURCE ${PS3RECOMP}/runtime/ppu/ppu_sysprx.cpp ${PS3RECOMP}/runtime/ppu/ppu_hle.cpp
 		${SOULBRANDT_PORT}/des_options.cpp TARGET_DIRECTORY desnx_host APPEND PROPERTY COMPILE_DEFINITIONS PPU_RT_DIRECT)
 endif()
+# A test build, with DESNX_NATIVE_CHECK=1: every store of the lift is told of, so that one a native function forgets shows.
+option(DESNX_STORE_LOG "the lift's stores told of, for the native functions' check" OFF)
+if(DESNX_STORE_LOG)
+	list(APPEND _desnx_ppu_defs DESNX_STORE_LOG)
+endif()
 set_source_files_properties(${DESNX_PPU_CHUNKS} ${CMAKE_SOURCE_DIR}/src/game/ppu_native.cpp TARGET_DIRECTORY desnx_lift PROPERTIES COMPILE_DEFINITIONS "${_desnx_ppu_defs}")
-if(DESNX_TOUR)   # its self-check with made-up contacts (ppu_native_simplex.inc)
+if(DESNX_TOUR AND NOT DESNX_PGO)   # its self-check with made-up contacts (ppu_native_simplex.inc); not with a profile: its branches would cost the solver its counts
 	set_property(SOURCE ${CMAKE_SOURCE_DIR}/src/game/ppu_native.cpp TARGET_DIRECTORY desnx_lift APPEND PROPERTY COMPILE_DEFINITIONS DESNX_TOUR)
 endif()
 # The lifted SPU images address the local store as the context's own ls_store, not through the pointer `ls` that
@@ -588,7 +610,7 @@ set_source_files_properties(${DESNX_MODULE} ${UAM_OBJECT} PROPERTIES EXTERNAL_OB
 add_dependencies(demonsouls_game uam_link)
 set_target_properties(demonsouls_game PROPERTIES LINKER_LANGUAGE CXX)
 target_link_libraries(demonsouls_game PRIVATE desnx_host desnx_gpu desnx_platform nx m)
-if(DESNX_PGO STREQUAL "gen")
+if(DESNX_PGO STREQUAL "gen" OR DESNX_PGO_AGAIN)
 	# nx_game_main.c names __gcov_dump and __gcov_reset weakly (a build without counters has none), and a weak
 	# reference does not pull an archive member: -u does.
 	target_link_options(demonsouls_game PRIVATE -Wl,-u,__gcov_dump -Wl,-u,__gcov_reset)
@@ -612,3 +634,36 @@ add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/demonsouls_game.nro
 	DEPENDS demonsouls_game ${CMAKE_SOURCE_DIR}/assets/icon.jpg ${CMAKE_BINARY_DIR}/demonsouls_game.nacp
 	COMMENT "The game's NRO" VERBATIM)
 add_custom_target(demonsouls_game_nro DEPENDS ${CMAKE_BINARY_DIR}/demonsouls_game.nro)
+
+# The packed NRO, the one for the card and the releases (152 MB in 45): a small loader with the program packed inside (src/pack). The
+# plain one above stays: an emulator cannot run the packed one. Needs the zstd program and devkitPro's switch-zstd; without them, or
+# with the counters of DESNX_PGO=gen, there is no such target.
+#   cmake --build build --target demonsouls_packed_nro
+set(DESNX_PACK_LEVEL 19 CACHE STRING "zstd's level for the packed NRO: 19 takes a minute, 3 a second and a quarter more bytes")
+find_program(DESNX_ZSTD_EXE zstd NO_CMAKE_FIND_ROOT_PATH)
+find_library(DESNX_ZSTD_LIB zstd)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(DESNX_ZSTD_EXE AND DESNX_ZSTD_LIB AND Python3_Interpreter_FOUND AND NOT DESNX_PGO STREQUAL "gen")
+	add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/pack/nx_pack.bin
+		COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/pack
+		COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/pack_nro.py ${CMAKE_BINARY_DIR}/demonsouls_game.nro
+			${CMAKE_BINARY_DIR}/pack/nx_pack.bin --level ${DESNX_PACK_LEVEL}
+		DEPENDS ${CMAKE_BINARY_DIR}/demonsouls_game.nro ${CMAKE_SOURCE_DIR}/tools/pack_nro.py
+		COMMENT "The program, packed" VERBATIM)
+	add_executable(demonsouls_pack EXCLUDE_FROM_ALL src/pack/nx_pack_main.c src/pack/nx_pack_start.s)
+	set_source_files_properties(src/pack/nx_pack_start.s PROPERTIES OBJECT_DEPENDS ${CMAKE_BINARY_DIR}/pack/nx_pack.bin
+		COMPILE_OPTIONS "-Wa,-I${CMAKE_BINARY_DIR}/pack")
+	get_filename_component(_desnx_zstd_dir ${DESNX_ZSTD_LIB} DIRECTORY)
+	target_include_directories(demonsouls_pack PRIVATE ${_desnx_zstd_dir}/../include)
+	target_link_libraries(demonsouls_pack PRIVATE ${DESNX_ZSTD_LIB} nx)
+	target_link_options(demonsouls_pack PRIVATE -Wl,--gc-sections -Wl,--wrap=__libnx_init)
+	add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/demonsouls_packed.nro
+		COMMAND ${NX_ELF2NRO_EXE} $<TARGET_FILE:demonsouls_pack> ${CMAKE_BINARY_DIR}/demonsouls_packed.nro
+			--icon=${CMAKE_SOURCE_DIR}/assets/icon.jpg --nacp=${CMAKE_BINARY_DIR}/demonsouls_game.nacp
+		COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/pack_nro.py --compare
+			${CMAKE_BINARY_DIR}/demonsouls_packed.nro ${CMAKE_BINARY_DIR}/demonsouls_game.nro
+		DEPENDS demonsouls_pack ${CMAKE_BINARY_DIR}/demonsouls_game.nro ${CMAKE_SOURCE_DIR}/assets/icon.jpg
+			${CMAKE_BINARY_DIR}/demonsouls_game.nacp
+		COMMENT "The packed NRO" VERBATIM)
+	add_custom_target(demonsouls_packed_nro DEPENDS ${CMAKE_BINARY_DIR}/demonsouls_packed.nro)
+endif()

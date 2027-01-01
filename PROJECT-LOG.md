@@ -282,7 +282,9 @@ From 25 December to 1 January, for 0.1.1 and 0.1.2. Same console, same clocks, t
 | Change | Before → after | Measured |
 |---|---|---|
 | **The image chain first.** Four threads make an image one after the other: together 21.2 of its 21.7 ms. They now go before the others when the game is allowed 60 frames per second, as they already did at 30. | Frames/s 46.3 → 48.2 (+4%)<br>Phalanx 36.2 → 39.1 (+8%) | Palace and Phalanx, 31 Dec, both settings in turn in one run, 10 s each |
+| **Shorter drawing commands.** Each vertex program was sent whole at every change: 46% of the words of a frame. Now only its number is sent, and a draw is one packet instead of about ten. | Display thread 11.3 → 10.9 ms (−3%)<br>Drawing thread 10.7 → 10.4 ms (−3%)<br>Total CPU: within the noise | Palace, 30 Dec, two runs each |
 | **Direct drawing commands.** The constants of the shaders travel in one packet instead of many register writes, and the drawing thread copies them without the emulated SPU transfers. | CPU 69.9 → 67.4 ms (−4%)<br>Frames/s 45.9 → 46.8 (+2%) | Palace, 31 Dec, two runs each |
+| **Waiting commands taken together.** The drawing thread fetched and checked its 5,800 commands per frame one by one. Those that only set a state now run in groups of up to 32. | Drawing thread 9.8 → 8.3 ms (−15%)<br>CPU 67.8 → 67.1 ms (−1%)<br>Frames/s: no change alone; 47.7 → 48.7 (+2%) once the image chain goes first | Palace, 31 Dec, four runs each. Nothing more at Phalanx |
 | **A new profile for six files only**, those with new functions that the old profile did not know. Three minutes to build the version that counts, instead of 38. | CPU 72.2 → 70.6 ms (−2%)<br>Frames/s 46.6 → 47.5 (+2%) | Palace, 1 Jan, two runs each, with the two effects below |
 | **Depth of field and distant characters back**, as in the original game. Paid with the gains above. | GPU about +1.5 ms<br>Frames/s 48.3 → 46.9 for the characters | Palace, 31 Dec. At 30 frames per second, no more late frames than without |
 | **A packed program.** A small loader unpacks it at the start, in 0.9 s. | 152 → 44 MB on the card<br>The same speed | Palace, 31 Dec, two runs each |
@@ -290,8 +292,17 @@ From 25 December to 1 January, for 0.1.1 and 0.1.2. Same console, same clocks, t
 **Two settings in one run.** Each start of the game has its own pace: 45.3 to 46.9 frames per second with nothing changed. Separate runs cannot
 see a gain of 1 or 2% through that. Changing the setting every 10 seconds, inside one run, can.
 
+**Kept, with no visible gain.** Three exact changes reduce the work, but the frame rate does not show it:
+
+- **Long SPU transfers cut up in C**, instead of by the translated routine: 0.12 → 0.01 ms per frame for the two routines of the particles.
+- **Vector permutations of a single register** read one register instead of two copies of it: 5,762 of the game's 8,037.
+- **Return addresses that nothing reads** are no longer written: 68,297 of 222,940. With the permutations, the program is 1.6 MB smaller, and
+  the CPU time is the same (75.0 and 74.9 ms).
+
 **What did not work: removing the drawing thread.** The game's own thread often waits for it, so it was given the work. The frame rate fell
 from 45.3 to 38.9: the same functions took a third longer there, probably because the two large programs push each other out of the caches.
+
+**Nor did putting the game's graphics thread first too.** With the same priority as the image chain, it cost 1.85 frames per second.
 
 **What players found**
 
